@@ -8,10 +8,15 @@ pub struct Frame {
     pub data: String,
 }
 
+/// Largest frame (data lines plus the line being read) a provider may send.
+const MAX_FRAME: usize = 16 * 1024 * 1024;
+
 #[derive(Default)]
 pub struct Decoder {
     line: Vec<u8>,
-    data: Vec<String>,
+    /// Data lines of the current frame, already joined with `\n`.
+    data: String,
+    has_data: bool,
     event: String,
     skip_lf: bool,
     first_line: bool,
@@ -26,28 +31,44 @@ impl Decoder {
         }
     }
 
-    pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<Frame>, String> {
+    /// Splits `bytes` at line endings with a vectorized search and copies the
+    /// text between them in bulk, rather than handling every byte separately.
+    pub fn feed(&mut self, mut bytes: &[u8]) -> Result<Vec<Frame>, String> {
         let mut frames = Vec::new();
-        for byte in bytes {
-            if self.skip_lf {
+        if self.skip_lf {
+            // The previous chunk ended with CR; a CRLF pair is one line ending.
+            if let Some((&first, rest)) = bytes.split_first() {
                 self.skip_lf = false;
-                if *byte == b'\n' {
-                    continue;
-                }
-            }
-            if *byte == b'\r' || *byte == b'\n' {
-                self.skip_lf = *byte == b'\r';
-                if let Some(frame) = self.finish_line()? {
-                    frames.push(frame);
-                }
-            } else {
-                self.line.push(*byte);
-                if self.line.len() + self.size > 16 * 1024 * 1024 {
-                    return Err("provider SSE frame exceeds 16 MiB".into());
+                if first == b'\n' {
+                    bytes = rest;
                 }
             }
         }
+        while let Some(end) = memchr::memchr2(b'\r', b'\n', bytes) {
+            self.extend_line(&bytes[..end])?;
+            let carriage_return = bytes[end] == b'\r';
+            bytes = &bytes[end + 1..];
+            if carriage_return {
+                match bytes.first() {
+                    Some(b'\n') => bytes = &bytes[1..],
+                    Some(_) => {}
+                    None => self.skip_lf = true,
+                }
+            }
+            if let Some(frame) = self.finish_line()? {
+                frames.push(frame);
+            }
+        }
+        self.extend_line(bytes)?;
         Ok(frames)
+    }
+
+    fn extend_line(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if self.line.len() + bytes.len() + self.size > MAX_FRAME {
+            return Err("provider SSE frame exceeds 16 MiB".into());
+        }
+        self.line.extend_from_slice(bytes);
+        Ok(())
     }
 
     fn finish_line(&mut self) -> Result<Option<Frame>, String> {
@@ -82,7 +103,11 @@ impl Decoder {
         match field {
             "data" => {
                 self.size += value.len() + 1;
-                self.data.push(value.to_string());
+                if self.has_data {
+                    self.data.push('\n');
+                }
+                self.data.push_str(value);
+                self.has_data = true;
             }
             "event" => self.event = value.to_string(),
             _ => {}
@@ -92,13 +117,13 @@ impl Decoder {
 
     fn take_frame(&mut self) -> Option<Frame> {
         self.size = 0;
-        if self.data.is_empty() {
+        if !std::mem::take(&mut self.has_data) {
             self.event.clear();
             return None;
         }
         Some(Frame {
             event: std::mem::take(&mut self.event),
-            data: std::mem::take(&mut self.data).join("\n"),
+            data: std::mem::take(&mut self.data),
         })
     }
 
@@ -165,6 +190,30 @@ mod tests {
             assert_eq!(frames[0].data, "{\n\"text\": \"café 中文\"}");
             assert_eq!(frames[1].data, "[DONE]");
         }
+    }
+    #[test]
+    fn empty_data_lines_still_dispatch_and_cr_at_chunk_end_pairs_with_lf() {
+        let mut decoder = Decoder::new();
+        let mut frames = decoder.feed(b"data:\r").unwrap();
+        frames.extend(decoder.feed(b"\n\r\ndata: a\r").unwrap());
+        frames.extend(decoder.feed(b"\r").unwrap());
+        frames.extend(decoder.finish().unwrap());
+        let data: Vec<_> = frames.iter().map(|frame| frame.data.as_str()).collect();
+        assert_eq!(data, ["", "a"]);
+    }
+    #[test]
+    fn frames_over_the_limit_are_rejected_in_one_chunk_or_many() {
+        let line = vec![b'x'; MAX_FRAME];
+        assert!(Decoder::new().feed(&line).is_ok());
+        let mut decoder = Decoder::new();
+        decoder.feed(b"data: ").unwrap();
+        assert!(decoder.feed(&line).is_err());
+        // Data lines of a frame that is still open count toward the limit.
+        let mut decoder = Decoder::new();
+        decoder.feed(b"data: ").unwrap();
+        decoder.feed(&line[..MAX_FRAME / 2]).unwrap();
+        decoder.feed(b"\n").unwrap();
+        assert!(decoder.feed(&line[..MAX_FRAME / 2]).is_err());
     }
     #[test]
     fn flushes_final_data_and_rejects_malformed_utf8() {

@@ -1104,6 +1104,7 @@ dependencies = [
  "futures",
  "glob",
  "libc",
+ "memchr",
  "ocmini-sandbox",
  "ocmini-tools",
  "rand 0.9.5",
