@@ -1116,9 +1116,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
- "unicode-width",
  "walkdir",
- "yaml_serde",
 ]
 
 [[package]]
@@ -1185,13 +1183,11 @@ dependencies = [
  "clap",
  "crossterm",
  "futures",
- "libc",
  "ocmini-core",
  "reqwest",
  "serde_json",
  "tempfile",
  "tokio",
- "tokio-util",
  "unicode-segmentation",
  "unicode-width",
 ]
