@@ -392,7 +392,7 @@ pub(super) async fn summarize_history(
             &completion.finish,
             &completion.usage,
         )?;
-        if !matches!(completion.finish.as_str(), "stop" | "end_turn" | "stop_sequence") {
+        if provider::finish_truncated(&completion.finish) {
             return Err(format!(
                 "Compaction did not finish (provider finish reason: {}); original history retained",
                 completion.finish

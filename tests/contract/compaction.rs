@@ -66,6 +66,47 @@ async fn incomplete_compaction_keeps_original_history_after_restart() {
 }
 
 #[tokio::test]
+async fn compaction_accepts_provider_specific_natural_stops() {
+    // OpenAI-compatible servers such as TGI and Together end a complete answer
+    // with their own reasons; only truncation may reject a checkpoint.
+    for reason in ["eos", "eos_token"] {
+        let mut checkpoint = text_script("Complete checkpoint", "");
+        checkpoint.chunks.last_mut().unwrap()["choices"][0]["finish_reason"] = json!(reason);
+        let mut provider =
+            Provider::start(vec![text_script("Original answer", ""), checkpoint]).await;
+        let server = TestServer::start(&provider, json!({})).await;
+        let sid = server.session(allow()).await;
+        server
+            .post(
+                &format!("/session/{sid}/message"),
+                &prompt("original", "Remember this"),
+            )
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        provider.request().await;
+        server
+            .post(
+                &format!("/session/{sid}/summarize"),
+                &json!({"providerID":"mock","modelID":"test-model"}),
+            )
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        provider.request().await;
+        let messages = server.messages(&sid).await;
+        assert!(
+            messages.iter().any(|m| m["info"]["summary"] == true),
+            "finish reason {reason} ends a complete checkpoint"
+        );
+    }
+}
+
+#[tokio::test]
 async fn one_tool_turn_can_compact_proactively_repeatedly() {
     let mut scripts = Vec::new();
     for step in 0..4 {
