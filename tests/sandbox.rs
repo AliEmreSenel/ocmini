@@ -612,6 +612,8 @@ async fn background_list_and_stop_work_inside_sandbox_and_respect_session_owners
         .unwrap();
     assert_eq!(stopped["metadata"]["stopped"], true);
     assert_eq!(stopped["metadata"]["status"], "exited");
+    // The reply waits for the whole group, so a check right after it is final.
+    assert_eq!(stopped["metadata"]["groupExited"], true);
     let check = jail
         .bash(format!(
             "kill -0 {pid} 2>/dev/null && echo LEADER_ALIVE || echo LEADER_GONE; kill -0 {child_pid} 2>/dev/null && echo CHILD_ALIVE || echo CHILD_GONE"
