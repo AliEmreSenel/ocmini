@@ -205,7 +205,7 @@ Sessions are saved in `$XDG_DATA_HOME/ocmini/ocmini.db`; refreshed credentials u
 
 History is kept unless `OCMINI_RETENTION_DAYS` enables pruning. Recovery marks interrupted work and preserves queued prompts without replaying potentially completed tool calls.
 
-Set `OPENCODE_PASSWORD` (or `OPENCODE_SERVER_PASSWORD`) to require Basic authentication with username `opencode`. The server defaults to `127.0.0.1:4096`; `--port 0` chooses a free port. `ocmini --help` lists commands. The reported version, `2.2.5-ocmini.<package version>`, identifies API compatibility.
+Set `OPENCODE_PASSWORD` (or `OPENCODE_SERVER_PASSWORD`) to require Basic authentication with username `opencode`; an empty variable counts as unset. The server defaults to `127.0.0.1:4096`; `--port 0` chooses a free port. `ocmini --help` lists commands. The reported version, `2.2.5-ocmini.<package version>`, identifies API compatibility.
 
 Async I/O uses one Tokio worker by default. Synchronous database operations hand the scheduler to another worker while they run, so database lock waits do not stall the async event loop. File operations and history loading also use the blocking pool. Set `TOKIO_WORKER_THREADS` to a positive integer to choose a different async worker count. SQLite checkpoints allow oversized journal files to shrink to 1 MiB on reuse; active transactions can temporarily exceed this size.
 
