@@ -18,8 +18,10 @@ use futures::StreamExt;
 use ocmini_core::tools::{changes, files};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::BinaryHeap;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
@@ -269,11 +271,22 @@ struct FindQuery {
     limit: Option<usize>,
 }
 
+/// Sets a flag when dropped. Axum drops a handler whose client went away, so
+/// blocking work polling the flag stops instead of running to completion.
+struct StopOnDrop(Arc<AtomicBool>);
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 async fn find(Query(query): Query<FindQuery>) -> Result<Json<Value>> {
     let root = absolute(&query.root)?;
     let needle = query.query.trim().to_lowercase();
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
     let include_hidden = needle.starts_with('.') || needle.contains("/.");
+    let stopped = Arc::new(AtomicBool::new(false));
+    let _stop = StopOnDrop(stopped.clone());
     blocking(move || {
         if !root.is_dir() {
             return Err(WebError::invalid(format!(
@@ -282,8 +295,13 @@ async fn find(Query(query): Query<FindQuery>) -> Result<Json<Value>> {
             )));
         }
         let mut stack = vec![root.clone()];
-        let mut hits: Vec<(u8, String, String)> = Vec::new();
+        // The best `limit` hits so far, worst on top: a better hit replaces
+        // it, so memory follows the limit rather than the size of the tree.
+        let mut best: BinaryHeap<(u8, String, PathBuf)> = BinaryHeap::with_capacity(limit + 1);
         while let Some(dir) = stack.pop() {
+            if stopped.load(Ordering::Relaxed) {
+                break;
+            }
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;
             };
@@ -322,14 +340,25 @@ async fn find(Query(query): Query<FindQuery>) -> Result<Json<Value>> {
                 } else {
                     2
                 };
-                hits.push((rank, rel_str, path.to_string_lossy().into_owned()));
+                if best.len() == limit
+                    && best.peek().is_some_and(|worst| {
+                        (rank, rel_str.as_str()) >= (worst.0, worst.1.as_str())
+                    })
+                {
+                    continue;
+                }
+                best.push((rank, rel_str, path));
+                if best.len() > limit {
+                    best.pop();
+                }
             }
         }
-        hits.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        hits.truncate(limit);
-        let entries: Vec<Value> = hits
+        let entries: Vec<Value> = best
+            .into_sorted_vec()
             .into_iter()
-            .map(|(_, relative, path)| json!({"relative": relative, "path": path}))
+            .map(
+                |(_, relative, path)| json!({"relative": relative, "path": path.to_string_lossy()}),
+            )
             .collect();
         Ok(Json(json!({
             "root": root.to_string_lossy(),
@@ -861,6 +890,59 @@ mod tests {
             .map(|e| e["relative"].as_str().unwrap())
             .collect();
         assert_eq!(rels, ["src/main.rs", "src/ui/panel.rs"]);
+    }
+
+    #[tokio::test]
+    async fn find_limit_keeps_the_best_ranked_hits_in_order() {
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["a", "b/deep", "c", "logdir"] {
+            std::fs::create_dir_all(root.path().join(dir)).unwrap();
+        }
+        // Ranks: name starts with the query (0), path does (1), contains it (2).
+        for file in [
+            "a/x-log.txt",
+            "b/deep/log-2.txt",
+            "c/zz-log.txt",
+            "log-1.txt",
+            "logs.md",
+            "c/log-0.txt",
+            "logdir/notes.txt",
+        ] {
+            std::fs::write(root.path().join(file), "").unwrap();
+        }
+        let find = |limit: usize| {
+            let uri = format!(
+                "/web/api/fs/find?root={}&query=log&limit={limit}",
+                query(root.path())
+            );
+            async move {
+                let (status, body) = call("GET", &uri, None).await;
+                assert_eq!(status, StatusCode::OK);
+                let found: Value = serde_json::from_slice(&body).unwrap();
+                found["entries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|e| e["relative"].as_str().unwrap().to_owned())
+                    .collect::<Vec<_>>()
+            }
+        };
+        let all = find(500).await;
+        assert_eq!(
+            all,
+            [
+                "b/deep/log-2.txt",
+                "c/log-0.txt",
+                "log-1.txt",
+                "logs.md",
+                "logdir/notes.txt",
+                "a/x-log.txt",
+                "c/zz-log.txt"
+            ]
+        );
+        for limit in 1..=all.len() {
+            assert_eq!(find(limit).await, all[..limit], "limit {limit}");
+        }
     }
 
     #[tokio::test]
