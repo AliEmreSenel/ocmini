@@ -536,6 +536,27 @@ async fn tools_cannot_inspect_trusted_runner_descriptors() {
 }
 
 #[tokio::test]
+async fn tools_run_in_a_new_session_without_the_callers_terminal() {
+    // Without a PID namespace the tool sees host session IDs, so this does
+    // not need a terminal: sharing the caller's session is the regression.
+    let mut jail = Jail::new(
+        json!({"mode":"isolated"}),
+        json!({"process_isolation":"none"}),
+    )
+    .await;
+    let out = jail
+        .bash("cut -d' ' -f6,7 /proc/self/stat; (exec 3</dev/tty) 2>/dev/null && echo TTY_OPEN || echo NO_TTY".into())
+        .await;
+    let text = out["output"].as_str().unwrap();
+    let mut fields = text.split_whitespace();
+    let session: i32 = fields.next().unwrap().parse().unwrap();
+    let terminal: i32 = fields.next().unwrap().parse().unwrap();
+    assert_ne!(session, unsafe { libc::getsid(0) }, "{text}");
+    assert_eq!(terminal, 0, "{text}");
+    assert!(text.contains("NO_TTY"), "{text}");
+}
+
+#[tokio::test]
 async fn background_list_and_stop_work_inside_sandbox_and_respect_session_ownership() {
     use std::time::Duration;
     let mut jail = Jail::new(json!({"mode":"isolated"}), json!({})).await;
