@@ -40,6 +40,41 @@ unsafe fn waitpid_retry(pid: i32) -> i32 {
     }
 }
 
+impl Child {
+    /// Asks the runner to stop (SIGTERM), so it can end its background jobs,
+    /// and waits up to `grace` for it before dropping, which sends SIGKILL.
+    /// Without a PID namespace, jobs in their own process groups would
+    /// otherwise outlive a killed runner.
+    pub fn terminate(self, grace: std::time::Duration) {
+        let deadline = std::time::Instant::now() + grace;
+        unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.pidfd.as_raw_fd(),
+                libc::SIGTERM,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            );
+            // A pidfd becomes readable when its process exits.
+            let mut exited = libc::pollfd {
+                fd: self.pidfd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            loop {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                let rc = libc::poll(
+                    &mut exited,
+                    1,
+                    left.as_millis().min(i32::MAX as u128) as i32,
+                );
+                if rc >= 0 || *libc::__errno_location() != libc::EINTR {
+                    break;
+                }
+            }
+        }
+    }
+}
 impl Drop for Child {
     fn drop(&mut self) {
         unsafe {
@@ -695,6 +730,14 @@ impl Boot {
             if poll.revents & libc::POLLHUP != 0 {
                 self.fail(0);
             }
+            // Tool runners have no terminal. A new session detaches them from
+            // the caller's controlling terminal, so a tool cannot open /dev/tty
+            // to inject input (TIOCSTI) or receive its job-control signals; the
+            // runner's lifetime is tied to its parent by PDEATHSIG instead. The
+            // standalone command keeps its caller's terminal on purpose.
+            if !self.command {
+                self.check(0, libc::setsid() as _);
+            }
             self.write(c"/proc/self/setgroups".as_ptr(), b"deny");
             self.write(c"/proc/self/uid_map".as_ptr(), &self.uid_map);
             self.write(c"/proc/self/gid_map".as_ptr(), &self.gid_map);
@@ -1142,6 +1185,15 @@ pub fn filter(unix: UnixSockets, io_uring: bool) -> Vec<libc::sock_filter> {
         }
         b.push(errno(libc::EPERM as u32));
     }
+    // Terminal input injection: TIOCSTI pushes bytes into a terminal's input
+    // queue and TIOCLINUX can paste the console selection. The kernel reads
+    // the request as a 32-bit int, so compare only the low word of argument 1.
+    b.push(jump(libc::SYS_ioctl as u32, 0, 5));
+    b.push(stmt(0x20, 24));
+    b.push(jump(libc::TIOCSTI as u32, 1, 0));
+    b.push(jump(libc::TIOCLINUX as u32, 0, 1));
+    b.push(errno(libc::EPERM as u32));
+    b.push(stmt(0x06, 0x7fff0000));
     b.push(stmt(0x06, 0x7fff0000));
     b
 }
@@ -1375,6 +1427,74 @@ pub fn finish_runtime(policy: &Policy) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_injection_ioctls_are_refused_and_others_reach_the_kernel() {
+        let filters = filter(UnixSockets::Off, false);
+        let prog = libc::sock_fprog {
+            len: filters.len() as u16,
+            filter: filters.as_ptr() as *mut _,
+        };
+        let null = std::fs::File::open("/dev/null").unwrap();
+        let fd = null.as_raw_fd() as libc::c_long;
+        // The filter is permanent, so apply it in a child. The child only
+        // makes raw system calls before _exit, which is safe after fork.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe {
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                    || libc::syscall(libc::SYS_seccomp, 1, 0, &prog) != 0
+                {
+                    libc::_exit(100);
+                }
+                let byte = 0u8;
+                let errno = |request: libc::c_long| {
+                    let result = libc::syscall(libc::SYS_ioctl, fd, request, &byte as *const u8);
+                    if result == -1 {
+                        *libc::__errno_location()
+                    } else {
+                        0
+                    }
+                };
+                let mut failures = 0;
+                if errno(libc::TIOCSTI as _) != libc::EPERM {
+                    failures |= 1;
+                }
+                if errno(libc::TIOCLINUX as _) != libc::EPERM {
+                    failures |= 2;
+                }
+                // /dev/null is not a terminal: an allowed request reaches the
+                // kernel and fails there instead of in the filter.
+                if errno(libc::TCGETS as _) != libc::ENOTTY {
+                    failures |= 4;
+                }
+                // The kernel ignores the high word of the request.
+                #[cfg(target_pointer_width = "64")]
+                if errno(libc::TIOCSTI as libc::c_long | 1 << 32) != libc::EPERM {
+                    failures |= 8;
+                }
+                libc::_exit(failures);
+            }
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { waitpid_retry_status(pid, &mut status) }, pid);
+        assert!(libc::WIFEXITED(status), "status {status}");
+        assert_eq!(
+            libc::WEXITSTATUS(status),
+            0,
+            "failed checks (bits: 1 TIOCSTI, 2 TIOCLINUX, 4 allowed ioctl, 8 high word)"
+        );
+    }
+
+    unsafe fn waitpid_retry_status(pid: i32, status: &mut i32) -> i32 {
+        loop {
+            let result = unsafe { libc::waitpid(pid, status, 0) };
+            if result >= 0 || std::io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                return result;
+            }
+        }
+    }
 
     #[test]
     fn reused_scratch_files_cannot_overwrite_symlink_or_hard_link_targets() {

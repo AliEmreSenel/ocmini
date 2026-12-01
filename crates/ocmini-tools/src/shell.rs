@@ -430,6 +430,50 @@ fn signal_group(pid: u32, signal: libc::c_int) -> Result<(), std::io::Error> {
     }
 }
 
+/// Whether any process in group `pgid` is still running. A killed descendant
+/// whose new parent never reaps it, such as PID 1 in many containers, stays a
+/// zombie that still answers `kill(-pgid, 0)` but holds no ports or files.
+#[cfg(unix)]
+fn group_running(pgid: u32) -> bool {
+    if let Err(err) = signal_group(pgid, 0) {
+        return err.raw_os_error() != Some(libc::ESRCH);
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        let mut members = 0;
+        for entry in entries.flatten() {
+            if !entry
+                .file_name()
+                .to_string_lossy()
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+            {
+                continue;
+            }
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            // Fields after the command name: state, ppid, pgrp.
+            let Some((_, rest)) = stat.rsplit_once(") ") else {
+                continue;
+            };
+            let mut fields = rest.split(' ');
+            let (state, group) = (fields.next(), fields.nth(1));
+            if group.and_then(|g| g.parse::<u32>().ok()) != Some(pgid) {
+                continue;
+            }
+            if !matches!(state, Some("Z" | "X")) {
+                return true;
+            }
+            members += 1;
+        }
+        // No member found means this /proc does not show the group (another
+        // PID namespace): trust the signal probe instead.
+        return members == 0;
+    }
+    true
+}
+
 pub async fn stop_background(
     session: &str,
     input: &BackgroundStopInput,
@@ -509,18 +553,17 @@ pub async fn stop_background(
             }
         }
 
-        let group_still_alive = match signal_group(pid, 0) {
-            Ok(()) => true,
-            Err(err) => err.raw_os_error() != Some(libc::ESRCH),
-        };
+        let group_alive = || group_running(pid);
         let leader_still_running = {
             let jobs = BACKGROUND.lock().unwrap();
             jobs.iter()
                 .find(|job| job.id == id)
                 .is_some_and(|job| job.exit.is_none())
         };
-        if leader_still_running || group_still_alive {
+        let mut group_exited = true;
+        if leader_still_running || group_alive() {
             kill_group(pid);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
             let wait_kill = async {
                 let notified = done.notified();
                 let exited = {
@@ -533,7 +576,15 @@ pub async fn stop_background(
                     notified.await;
                 }
             };
-            let _ = tokio::time::timeout(Duration::from_secs(1), wait_kill).await;
+            let _ = tokio::time::timeout_at(deadline, wait_kill).await;
+            // SIGKILL is delivered asynchronously, so the leader's exit does not
+            // mean its descendants are gone. One still holding a port or file
+            // would break an immediate restart: report the stop once the whole
+            // group has exited, within the same deadline.
+            while group_alive() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            group_exited = !group_alive();
         }
 
         let exit = {
@@ -543,15 +594,23 @@ pub async fn stop_background(
                 .and_then(|job| job.exit)
                 .flatten()
         };
+        let output = if group_exited {
+            format!("Stopped background job {id} (pid {pid}) and its process group.")
+        } else {
+            format!(
+                "Stopped background job {id} (pid {pid}); processes in its group were killed but had not exited after 1 second."
+            )
+        };
         Ok(ToolOutput {
             title: format!("stopped background pid {pid}"),
-            output: format!("Stopped background job {id} (pid {pid}) and its process group."),
+            output,
             metadata: json!({
                 "jobID": id,
                 "pid": pid,
                 "status": "exited",
                 "stopped": true,
                 "alreadyExited": false,
+                "groupExited": group_exited,
                 "exit": exit,
             }),
         })
@@ -704,6 +763,26 @@ fn stop_matching_jobs(keep: impl Fn(&BackgroundJob) -> bool) {
 pub fn stop_background_jobs() {
     #[cfg(unix)]
     stop_matching_jobs(|_| false);
+}
+
+/// Background jobs of `session` that have not exited.
+pub fn running_jobs(session: &str) -> usize {
+    #[cfg(unix)]
+    {
+        BACKGROUND
+            .lock()
+            .map(|jobs| {
+                jobs.iter()
+                    .filter(|job| job.session == session && job.exit.is_none())
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = session;
+        0
+    }
 }
 
 /// Ends the background jobs one session started. Aborting a turn and deleting a
@@ -1567,6 +1646,7 @@ mod tests {
         assert_eq!(stopped.metadata["stopped"], true);
         assert_eq!(stopped.metadata["alreadyExited"], false);
         assert_eq!(stopped.metadata["status"], "exited");
+        assert_eq!(stopped.metadata["groupExited"], true);
         assert_process_stopped(pid as i32).await;
         assert_process_stopped(child_pid).await;
 

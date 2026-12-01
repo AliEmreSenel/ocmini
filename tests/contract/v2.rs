@@ -1498,6 +1498,30 @@ async fn v2_message_pagination_get_context_inbox_skills_command_and_form_events(
         json!({"messageID":"msg_form","files":false}),
     )
     .await;
+    // A prompt the server rejects must not commit the staged revert.
+    let rejected = server
+        .post(
+            &format!("/api/session/{sid}/prompt"),
+            &json!({"id":"not-a-message-id","text":"Rejected"}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), 400);
+    assert_eq!(
+        server
+            .get(&format!("/api/session/{sid}/message/msg_form"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200,
+        "a rejected prompt keeps the staged revert's history"
+    );
+    assert_eq!(
+        get(&server, &format!("/api/session/{sid}")).await["data"]["revert"]["messageID"],
+        "msg_form"
+    );
     server
         .post(
             &format!("/api/session/{sid}/command"),

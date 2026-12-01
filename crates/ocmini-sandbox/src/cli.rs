@@ -1,6 +1,6 @@
 use crate::config::Overrides;
 use clap::Args;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::path::PathBuf;
 
 #[derive(Args, Default)]
@@ -58,12 +58,7 @@ impl SandboxArgs {
             read().map_err(|e| format!("Sandbox overlay {}: {e}", path.display()))?;
         }
         if let Some(mode) = &self.network {
-            let mut network = json!({"mode": mode});
-            if mode == "firewall" {
-                network["inbound"] = json!({"default": "deny"});
-                network["outbound"] = json!({"default": "deny"});
-            }
-            overrides.set("network", network)?;
+            overrides.set("network", crate::config::network_block(mode))?;
         }
         for (key, value) in &self.set {
             overrides.set(key, value.clone())?;

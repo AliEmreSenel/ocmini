@@ -169,10 +169,16 @@ impl PreparedTool {
             ),
             Tool::Task(plan) => ("task", vec![plan.input.subagent_type.clone()]),
             _ => match Builtin::from_name(name) {
-                Some(Builtin::Bash) => (
-                    "bash",
-                    vec![self.args["command"].as_str().unwrap_or_default().into()],
-                ),
+                // Each command the line runs is checked, so an allow rule for
+                // its first command cannot approve the rest.
+                Some(Builtin::Bash) => {
+                    let line = self.args["command"].as_str().unwrap_or_default();
+                    let mut commands = crate::shell_syntax::split(line).commands;
+                    if commands.is_empty() {
+                        commands.push(line.into());
+                    }
+                    ("bash", commands)
+                }
                 Some(Builtin::BackgroundRead) => (
                     "background_read",
                     vec![self.args["job_id"].as_str().unwrap_or_default().into()],

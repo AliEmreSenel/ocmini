@@ -16,6 +16,30 @@ pub use catalog::normalize_provider;
 pub use hooks::{complete_text, prepare_hooks, TEXT_TRANSFORMED};
 pub use replay::reconcile_text;
 
+/// Whether a finish reason means the model stopped before completing its
+/// answer: an output or context limit, a filter, a pause, a tool call or an
+/// unrecognised incomplete status. Adapters normalize the common spellings, but
+/// OpenAI-compatible servers pass their own reasons through, and a natural stop
+/// is spelled `stop`, `eos`, `eos_token`, `end_turn` and more, so callers that
+/// need a finished answer reject truncation rather than allowlisting stops.
+pub fn finish_truncated(finish: &str) -> bool {
+    matches!(
+        finish,
+        "" | "length"
+            | "max_tokens"
+            | "model_length"
+            | "model_context_window_exceeded"
+            | "content-filter"
+            | "content_filter"
+            | "tool-calls"
+            | "tool_calls"
+            | "tool_use"
+            | "pause_turn"
+            | "unknown"
+            | "error"
+    )
+}
+
 /// Internal context messages belong to the surrounding user turn. Keep this
 /// marker through compaction, but never expose it to providers or hooks.
 pub(crate) const SYNTHETIC_CONTEXT: &str = "ocminiSynthetic";

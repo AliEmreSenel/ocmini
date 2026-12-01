@@ -275,6 +275,12 @@ fn argument_candidates(
                 .map(|p| (p.clone(), "Sandbox preset".to_owned()))
                 .collect();
             items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            items.extend(
+                super::sandbox::SUBCOMMANDS
+                    .iter()
+                    .filter(|(word, _)| word.starts_with(&lower))
+                    .map(|(word, what)| ((*word).to_owned(), (*what).to_owned())),
+            );
             items
         }
         "attach" => workspace_files(ctx.directory, prefix, 40),

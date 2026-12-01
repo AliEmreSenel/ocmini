@@ -2268,6 +2268,9 @@
   }
 
   // ---------- sandbox ----------
+  // Each root session runs with a preset plus its own switchable rules. A
+  // change restarts the session's sandbox at once, which stops its background
+  // jobs, so the panel asks first unless sandbox.restart_warning is false.
   async function loadSandboxChoices() {
     try {
       state.sandboxChoices = await api("GET", "/web/api/sandbox?" + q({ directory: state.dir }));
@@ -2286,41 +2289,228 @@
     renderSandbox();
   }
   function renderSandbox() {
-    const select = $("#sandbox");
+    const button = $("#sandbox");
     const info = state.sid ? state.sandbox : state.sandboxChoices;
     // Builds without sandbox support only offer "off"; there is nothing to choose.
-    if (!info || !info.available || info.error) { select.hidden = true; return; }
-    const current = state.sid ? info.preset || "" : state.sandboxPick;
-    select.replaceChildren(
-      h("option", { value: "", text: "Sandbox: " + info.default + " (default)" }),
-      ...info.presets.map((p) => h("option", { value: p, text: "Sandbox: " + p })));
-    select.value = current;
-    if (select.value !== current) {
-      select.append(h("option", { value: current, text: "Sandbox: " + current }));
-      select.value = current;
-    }
-    select.hidden = false;
-    const busy = state.sid && state.busy.has(state.sid);
-    select.disabled = !!info.forced || (state.sid && info.root === false) || !!busy;
-    select.title = info.forced ? "This server was started with --sandbox-preset " + info.forced
-      : state.sid && info.root === false ? "Subagent sessions use their parent's sandbox"
-        : busy ? "Stop the session to change its sandbox"
-          : state.sid ? "Sandbox for this session's next turn; changing it stops its background jobs" : "Sandbox for the new session";
+    if (!info || !info.available) { button.hidden = true; return; }
+    const preset = state.sid ? info.effective || info.default : state.sandboxPick || info.default;
+    const on = state.sid ? (info.rules || []).filter((rule) => rule.enabled).length : 0;
+    button.textContent = "Sandbox: " + preset + (on ? " +" + on : "");
+    button.classList.toggle("warn", !!info.error);
+    button.title = info.error ? info.error
+      : state.sid ? "Sandbox preset and rules for this session" + (on ? " (" + on + " rule" + (on === 1 ? "" : "s") + " on)" : "")
+        : "Sandbox for the new session";
+    button.hidden = false;
   }
-  async function selectSandbox() {
-    const preset = $("#sandbox").value;
-    if (!state.sid) {
-      state.sandboxPick = preset;
-      return;
+  function openSandbox() {
+    if (!state.sid) return openNewSandbox();
+    const sid = state.sid;
+    api("GET", "/web/api/session/" + encodeURIComponent(sid) + "/sandbox").then((info) => {
+      if (sid !== state.sid) return;
+      state.sandbox = info;
+      renderSandbox();
+      renderSandboxPanel(sid, info);
+    }, fail);
+  }
+  function presetChoices(info, value) {
+    const select = h("select", { id: "sandbox-preset" },
+      h("option", { value: "", text: info.default + " (default)" }),
+      ...info.presets.map((p) => h("option", { value: p, text: p })));
+    select.value = value;
+    if (select.value !== value) { select.append(h("option", { value, text: value })); select.value = value; }
+    return select;
+  }
+  function presetFile(info, name) {
+    return info.folder ? info.folder.replace(/[\\/]+$/, "") + state.sep + name + ".json" : null;
+  }
+  function openNewSandbox() {
+    const info = state.sandboxChoices;
+    if (!info) return;
+    const select = presetChoices(info, state.sandboxPick);
+    select.disabled = !!info.forced;
+    select.onchange = () => { state.sandboxPick = select.value; renderSandbox(); };
+    modal("Sandbox", h("div", {},
+      h("div", { class: "field" }, h("label", { for: select.id, text: "Preset" }), select,
+        info.forced ? h("div", { class: "hint", text: "This server was started with --sandbox-preset " + info.forced }) : null),
+      h("p", { class: "note", text: "The new session starts with this preset. Add rules for it once it has started." })));
+  }
+  // A rule saved with the session: fields replaced ("set") and list items
+  // added ("add"), using the dotted keys of --sandbox-set and --sandbox-add.
+  const RULE_KINDS = [
+    ["read", "Read files in", "path"],
+    ["write", "Read and write files in", "path"],
+    ["exec", "Run programs from", "path"],
+    ["hide", "Hide a granted path", "path"],
+    ["allow", "Allow outbound connections to", "peer"],
+    ["block", "Block outbound connections to", "peer"],
+    ["allow-in", "Allow inbound connections from", "peer"],
+    ["network", "Use network mode", "mode"],
+    ["env", "Pass an environment variable", "name"],
+    ["isolation", "Isolate processes fully", "none"],
+    ["custom", "Change another setting", "custom"],
+  ];
+  // `~` is the home folder and a relative path is inside the workspace, as
+  // the preset variables ${home} and ${workspace} spell them.
+  function rulePath(path) {
+    path = path.trim();
+    if (path === "~") return "${home}";
+    if (path.startsWith("~/")) return "${home}" + path.slice(1);
+    if (path.startsWith("/") || path.startsWith("$") || /^[A-Za-z]:[\\/]/.test(path)) return path;
+    return "${workspace}/" + path.replace(/^\.\//, "");
+  }
+  function buildRule(kind, form) {
+    const value = (name) => (form[name] ? form[name].value.trim() : "");
+    const need = (name, what) => { const v = value(name); if (!v) throw new Error("Enter " + what); return v; };
+    const peer = (direction) => {
+      const target = need("target", direction === "outbound" ? "a host or address" : "an address");
+      const rule = {};
+      const protocol = value("protocol");
+      if (protocol && protocol !== "any") rule.protocol = protocol;
+      rule[direction === "outbound" ? "destination" : "source"] = target;
+      if (value("port")) rule.port = Number(value("port"));
+      return rule;
+    };
+    switch (kind) {
+      case "read": return { add: { "fs.readable": [rulePath(need("path", "a path"))] } };
+      case "write": { const p = rulePath(need("path", "a path")); return { add: { "fs.readable": [p], "fs.writable": [p] } }; }
+      case "exec": { const p = rulePath(need("path", "a path")); return { add: { "fs.readable": [p], "fs.exec": [p] } }; }
+      case "hide": return { add: { "fs.hide": [rulePath(need("path", "a path"))] } };
+      case "allow": return { add: { "network.outbound.allow": [peer("outbound")] } };
+      case "block": return { add: { "network.outbound.deny": [peer("outbound")] } };
+      case "allow-in": return { add: { "network.inbound.allow": [peer("inbound")] } };
+      case "network": {
+        const mode = value("mode");
+        const block = { mode };
+        if (mode === "firewall") { block.inbound = { default: "deny" }; block.outbound = { default: "deny" }; }
+        return { set: { network: block } };
+      }
+      case "env": return { add: { "env.allow": [need("name", "a variable name or pattern")] } };
+      case "isolation": return { set: { process_isolation: "full" } };
+      case "custom": {
+        const key = need("key", "a setting such as fs.readable");
+        const raw = need("value", "a value");
+        let parsed;
+        try { parsed = JSON.parse(raw); } catch { parsed = raw; }
+        return { [value("op") || "add"]: { [key]: parsed } };
+      }
     }
-    const choice = preset || (state.sandbox && state.sandbox.default);
+    throw new Error("Unknown rule kind");
+  }
+  function ruleForm(kind) {
+    const input = (name, placeholder, props = {}) => h("input", { name, placeholder, "aria-label": placeholder, ...props });
+    const select = (name, label, options) => h("select", { name, "aria-label": label }, ...options.map(([v, t]) => h("option", { value: v, text: t })));
+    const shape = (RULE_KINDS.find((k) => k[0] === kind) || [])[2];
+    switch (shape) {
+      case "path": return [input("path", "/path, ~/path or path in the workspace")];
+      case "peer": return [
+        input("target", kind === "allow-in" ? "Address or network, e.g. 10.0.0.0/8" : "Host or address, e.g. *.github.com"),
+        input("port", "Port", { type: "number", min: 1, max: 65535, class: "port" }),
+        select("protocol", "Protocol", [["tcp", "TCP"], ["udp", "UDP"], ["icmp", "ICMP"], ["any", "Any"]])];
+      case "mode": return [select("mode", "Network mode", [["host", "host: no network sandbox"],
+        ["outbound-only", "outbound-only"], ["inbound-only", "inbound-only"], ["isolated", "isolated"],
+        ["firewall", "firewall: deny all except allow rules"]])];
+      case "name": return [input("name", "Name or pattern, e.g. GOPATH or AWS_*")];
+      case "custom": return [select("op", "Change", [["add", "Add to list"], ["set", "Replace"]]),
+        input("key", "Setting, e.g. fs.readable"), input("value", "Value: JSON or text")];
+      default: return [];
+    }
+  }
+  function renderSandboxPanel(sid, info, notice) {
+    const rules = info.rules || [];
+    const editable = info.root && !info.error;
+    const apply = (change) => changeSandbox(sid, info, change);
+    const preset = presetChoices(info, info.preset || "");
+    preset.disabled = !info.root || !!info.forced;
+    preset.onchange = () => apply({ preset: preset.value || info.default });
+    const effective = info.effective || info.default;
+    const file = presetFile(info, effective);
+    const list = rules.length ? h("ul", { class: "sandbox-rules" }, ...rules.map((rule, index) => {
+      const toggle = h("input", { type: "checkbox", checked: !!rule.enabled, disabled: !info.root,
+        "aria-label": (rule.enabled ? "Turn off: " : "Turn on: ") + info.summaries[index],
+        onchange: () => apply({ rules: rules.map((r, i) => (i === index ? { ...r, enabled: toggle.checked } : r)) }) });
+      return h("li", { class: rule.enabled ? "" : "off" },
+        h("label", {}, toggle, h("span", { text: info.summaries[index] || JSON.stringify(rule) })),
+        info.root ? h("button", { type: "button", class: "link", text: "Remove",
+          onclick: () => apply({ rules: rules.filter((_, i) => i !== index) }) }) : null);
+    })) : h("p", { class: "note", text: "No rules. The preset alone decides what tools can reach." });
+    const kind = h("select", { name: "kind", "aria-label": "Rule" }, ...RULE_KINDS.map(([value, text]) => h("option", { value, text })));
+    const inputs = h("span", { class: "rule-inputs" });
+    const form = h("form", { class: "sandbox-add", onsubmit: (event) => {
+      event.preventDefault();
+      let rule;
+      try { rule = buildRule(kind.value, form.elements); } catch (error) { return toast(error.message, true); }
+      apply({ rules: rules.concat([{ enabled: true, ...rule }]) });
+    } }, kind, inputs, h("button", { type: "submit", class: "primary", text: "Add" }));
+    kind.onchange = () => inputs.replaceChildren(...ruleForm(kind.value));
+    kind.onchange();
+    modal("Sandbox", h("div", { class: "sandbox-panel" },
+      notice ? h("div", { class: "note", text: notice }) : null,
+      info.root ? null : h("p", { class: "note" }, "Subagent sessions use their parent's sandbox. ",
+        h("button", { type: "button", class: "link", text: "Open the parent session", onclick: () => { $("#modal").close(); openSession(info.rootID); } })),
+      info.error ? h("div", { class: "error", text: info.error + (info.root ? "\nChoose a preset to replace the saved settings." : "") }) : null,
+      h("div", { class: "field" }, h("label", { for: preset.id, text: "Preset" }), preset,
+        h("div", { class: "hint", text: info.forced ? "This server was started with --sandbox-preset " + info.forced
+          : info.preset ? "Saved for this session" : "The session takes the default when its next turn starts" })),
+      file ? h("div", { class: "buttons" },
+        h("button", { type: "button", text: "Edit " + effective + ".json", onclick: () => { $("#modal").close(); openFile(file); } }),
+        info.root && info.preset ? h("button", { type: "button", text: "Reload preset file",
+          title: "Apply the preset file's current contents to this session, keeping its rules",
+          onclick: () => apply({ preset: info.preset }) }) : null) : null,
+      h("h3", { text: "Rules for this session" }),
+      info.off ? h("p", { class: "note", text: "The " + effective + " preset runs tools without a sandbox, so rules have no effect until you pick another preset." }) : null,
+      list,
+      editable ? form : null,
+      h("p", { class: "note", text: "Rules apply after the preset, in order, and stay with this session; switch one off to undo it. " +
+        "A change restarts the sandbox right away: background jobs stop, its private /tmp is cleared, and a command running at that moment fails." +
+        (info.jobs ? " " + info.jobs + " background job" + (info.jobs === 1 ? " is" : "s are") + " running now." : "") }),
+      info.config ? h("details", { class: "sandbox-config" }, h("summary", { text: "Preset settings" }),
+        h("pre", { class: "code" }, h("code", { text: JSON.stringify(info.config, null, 2) }))) : null));
+  }
+  // Resolves true to go ahead. "Don't ask again" saves sandbox.restart_warning
+  // in the global configuration, which the terminal interface also reads.
+  function confirmRestart(info) {
+    return new Promise((resolve) => {
+      const dialog = $("#modal");
+      let settled = false;
+      const done = (value) => { if (!settled) { settled = true; dialog.removeEventListener("close", closed); resolve(value); } };
+      const closed = () => done(false);
+      dialog.addEventListener("close", closed);
+      const quiet = h("input", { type: "checkbox", id: "sandbox-quiet" });
+      const jobs = info.jobs || 0;
+      const what = [];
+      if (jobs) what.push(jobs + " background job" + (jobs === 1 ? " is" : "s are") + " running and will stop");
+      if (info.busy) what.push("the session is working, and a command running right now will fail");
+      modal("Restart the sandbox?", h("div", {},
+        h("p", { text: "Applying this change restarts the session's sandbox: " + what.join("; ") + "." }),
+        h("label", { class: "check" }, quiet, " Don't ask again"),
+        h("div", { class: "buttons" },
+          h("button", { type: "button", class: "primary", text: "Restart and apply", onclick: async () => {
+            if (quiet.checked) {
+              try {
+                await api("PATCH", "/web/api/config", { scope: "global", directory: state.dir, set: { "sandbox.restart_warning": false } });
+              } catch (error) { fail(error); }
+            }
+            done(true);
+          } }),
+          h("button", { type: "button", text: "Cancel", onclick: () => done(false) }))));
+    });
+  }
+  async function changeSandbox(sid, info, change) {
+    if (info.restartWarning !== false && ((info.jobs || 0) > 0 || info.busy)) {
+      const go = await confirmRestart(info);
+      if (!go) {
+        if ($("#modal").open) renderSandboxPanel(sid, info);
+        return;
+      }
+    }
     try {
-      state.sandbox = await api("PUT", "/web/api/session/" + encodeURIComponent(state.sid) + "/sandbox", { preset: choice });
-      toast("Sandbox: " + choice + " applies from the next turn");
+      const next = await api("PUT", "/web/api/session/" + encodeURIComponent(sid) + "/sandbox", change);
+      if (sid === state.sid) { state.sandbox = next; renderSandbox(); }
+      renderSandboxPanel(sid, next, "Applied. " + (next.off ? "Tools run without a sandbox." : "Tools use the new settings from their next call."));
     } catch (error) {
       fail(error);
+      if ($("#modal").open) renderSandboxPanel(sid, info);
     }
-    renderSandbox();
   }
 
   // ---------- settings ----------
@@ -2329,9 +2519,11 @@
     small_model: "Small model",
     title_model: "Title model",
     sandbox: "Default sandbox",
+    "sandbox.restart_warning": "Confirm sandbox restarts",
     "compaction.auto": "Auto compaction",
     "compaction.prune": "Prune old tool output",
   };
+  const BOOLEAN_SETTINGS = new Set(["sandbox.restart_warning", "compaction.auto", "compaction.prune"]);
   async function openSettings(scope = store.get("settingsScope") || "project", initialData = null) {
     let data = initialData;
     if (!data) {
@@ -2369,7 +2561,7 @@
       for (const [key, select] of Object.entries(controls)) {
         const v = select.value;
         if (v === initial[key]) continue;
-        set[key] = v === "" ? null : key.startsWith("compaction.") ? v === "true" : v;
+        set[key] = v === "" ? null : BOOLEAN_SETTINGS.has(key) ? v === "true" : v;
       }
       if (!Object.keys(set).length) return toast("No changes to save");
       try {
@@ -2403,6 +2595,8 @@
         "In effect: " + (effective.title_model ? effective.title_model : "first line of the prompt, no model call")),
       sandbox.available ? field("sandbox", [h("option", { value: "", text: "Not set" })].concat((sandbox.presets || []).map((p) => h("option", { value: p, text: p }))),
         "In effect for new sessions: " + eff(sandbox.default) + (sandbox.forced ? " (forced by --sandbox-preset)" : "")) : null,
+      sandbox.available ? field("sandbox.restart_warning", boolOptions(),
+        "Ask before a sandbox change stops background jobs or a running command. In effect: " + (sandbox.restartWarning === false ? "off" : "on")) : null,
       field("compaction.auto", boolOptions(), "In effect: " + (effective.compaction ? (effective.compaction.auto ? "on" : "off") : "unknown")),
       field("compaction.prune", boolOptions(), "In effect: " + (effective.compaction ? (effective.compaction.prune ? "on" : "off") : "unknown")),
       h("div", { class: "buttons" },
@@ -2511,7 +2705,7 @@
     $("#theme-toggle").onclick = cycleTheme;
     $("#quick-open").onclick = openQuickOpen;
     $("#quick-open-top").onclick = openQuickOpen;
-    $("#sandbox").onchange = selectSandbox;
+    $("#sandbox").onclick = openSandbox;
     document.querySelectorAll(".scope button[data-scope]").forEach((b) => (b.onclick = () => {
       state.scope = b.dataset.scope;
       store.set("scope", state.scope);

@@ -212,14 +212,19 @@ pub struct Config {
 impl Config {
     pub(crate) fn sandbox_preset(&self) -> Result<&str, String> {
         let invalid = || {
-            "sandbox must be a preset name or an object containing only a string preset".to_owned()
+            "sandbox must be a preset name or an object with a string preset and a boolean restart_warning"
+                .to_owned()
         };
         match self.extra.get("sandbox") {
             None => Ok("off"),
             Some(Value::String(name)) => Ok(name),
             Some(value) => {
                 let object = value.as_object().ok_or_else(invalid)?;
-                if object.keys().any(|key| key != "preset") {
+                if object.iter().any(|(key, value)| match key.as_str() {
+                    "preset" => false,
+                    "restart_warning" => !value.is_boolean(),
+                    _ => true,
+                }) {
                     return Err(invalid());
                 }
                 match object.get("preset") {
@@ -228,6 +233,15 @@ impl Config {
                 }
             }
         }
+    }
+
+    /// Whether to confirm sandbox changes that would stop running work.
+    pub fn sandbox_restart_warning(&self) -> bool {
+        self.extra
+            .get("sandbox")
+            .and_then(|sandbox| sandbox.get("restart_warning"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
     }
 
     #[cfg(not(feature = "sandbox"))]
@@ -913,9 +927,17 @@ mod tests {
                 "workspace-write",
             ),
             (json!({"sandbox":{}}), "off"),
+            (
+                json!({"sandbox":{"preset":"read-only","restart_warning":false}}),
+                "read-only",
+            ),
         ] {
-            let config: Config = serde_json::from_value(value).unwrap();
+            let config: Config = serde_json::from_value(value.clone()).unwrap();
             assert_eq!(config.sandbox_preset().unwrap(), expected);
+            assert_eq!(
+                config.sandbox_restart_warning(),
+                value["sandbox"]["restart_warning"] != false
+            );
         }
         for value in [
             json!(null),
@@ -923,6 +945,7 @@ mod tests {
             json!(["locked-read"]),
             json!({"preset":false}),
             json!({"preset":"off","unknown":true}),
+            json!({"preset":"off","restart_warning":"no"}),
         ] {
             let config: Config = serde_json::from_value(json!({"sandbox":value})).unwrap();
             assert!(config.sandbox_preset().is_err());

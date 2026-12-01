@@ -19,8 +19,10 @@ async fn post(server: &TestServer, path: &str, body: Value) -> Value {
 }
 
 async fn json_of(response: reqwest::Response, status: u16) -> Value {
-    assert_eq!(response.status(), status);
-    response.json().await.unwrap()
+    let actual = response.status();
+    let text = response.text().await.unwrap();
+    assert_eq!(actual, status, "{text}");
+    serde_json::from_str(&text).unwrap()
 }
 
 #[tokio::test]
@@ -39,7 +41,7 @@ async fn web_interface_shares_the_password_gate_and_serves_the_page() {
 }
 
 #[tokio::test]
-async fn sessions_choose_a_sandbox_at_creation_and_change_it_while_idle() {
+async fn sessions_choose_a_sandbox_at_creation_and_change_its_preset_and_rules() {
     let provider = Provider::start(vec![]).await;
     let server = TestServer::start(&provider, json!({})).await;
     let created = post(
@@ -88,20 +90,53 @@ async fn sessions_choose_a_sandbox_at_creation_and_change_it_while_idle() {
         .await
         .unwrap();
     assert_eq!(json_of(changed, 200).await["preset"], "off");
-    let child = post(&server, "/api/session", json!({"parentID":sid})).await;
-    let child = child["data"]["id"].as_str().unwrap();
-    let refused = server
+
+    // Rules stay with the session; under "off" they are kept but inactive.
+    let rules = json!([{"enabled":true,"add":{"fs.readable":["/usr"]}}]);
+    let response = server
         .client
-        .put(format!("{}/web/api/session/{child}/sandbox", server.url))
-        .json(&json!({"preset":"off"}))
+        .put(format!("{}/web/api/session/{sid}/sandbox", server.url))
+        .json(&json!({"rules":rules}))
         .send()
         .await
         .unwrap();
-    assert_eq!(
-        refused.status(),
-        400,
-        "subagents use their parent's sandbox"
-    );
+    if cfg!(feature = "sandbox") {
+        let state = json_of(response, 200).await;
+        assert_eq!(state["rules"], rules);
+        assert_eq!(state["summaries"], json!(["Read /usr"]));
+        assert_eq!(state["off"], true);
+        assert_eq!(state["jobs"], 0);
+        assert_eq!(state["busy"], false);
+    } else {
+        assert_eq!(response.status(), 400, "rules need the sandbox feature");
+    }
+    let child = post(&server, "/api/session", json!({"parentID":sid})).await;
+    let child = child["data"]["id"].as_str().unwrap();
+    for body in [json!({"preset":"off"}), json!({"rules":[]})] {
+        let refused = server
+            .client
+            .put(format!("{}/web/api/session/{child}/sandbox", server.url))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            refused.status(),
+            400,
+            "subagents use their parent's sandbox"
+        );
+    }
+    let state = json_of(
+        server
+            .get(&format!("/web/api/session/{child}/sandbox"))
+            .send()
+            .await
+            .unwrap(),
+        200,
+    )
+    .await;
+    assert_eq!(state["root"], false);
+    assert_eq!(state["rootID"], sid.as_str());
 }
 
 #[tokio::test]
@@ -146,6 +181,33 @@ async fn settings_edit_project_configuration_and_reject_invalid_results() {
         400,
         "only form fields are editable"
     );
+
+    // The restart warning shares the sandbox object with the preset name and
+    // folds back to the short form when only the preset is left.
+    json_of(patch(json!({"sandbox":"off"})).await.unwrap(), 200).await;
+    let quiet = json_of(
+        patch(json!({"sandbox.restart_warning":false}))
+            .await
+            .unwrap(),
+        200,
+    )
+    .await;
+    assert_eq!(quiet["sandbox"]["restartWarning"], false);
+    let written: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(
+        written["sandbox"],
+        json!({"preset":"off","restart_warning":false})
+    );
+    let loud = json_of(
+        patch(json!({"sandbox.restart_warning":null}))
+            .await
+            .unwrap(),
+        200,
+    )
+    .await;
+    assert_eq!(loud["sandbox"]["restartWarning"], true);
+    let written: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(written["sandbox"], "off");
 
     std::fs::write(
         &file,

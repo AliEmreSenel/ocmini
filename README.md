@@ -65,8 +65,8 @@ To use it with T3 Code, set the OpenCode provider's binary path to the installed
 - **MCP & Theme:** header controls open an MCP status and connect/disconnect panel and cycle the light/dark/system theme.
 - **Shared sessions:** any number of browsers or devices can open the same chat on one server. Each sees the live stream, the same pending inputs, approvals and questions, and can steer or queue while the agent works. Steers are taken at the next model step boundary. A chat that another ocmini process is running, such as T3's own server, is followed from its saved history every 2 seconds while it is open and running there. New input waits until that process finishes, since its live state, approvals and interrupts belong to it.
 - **Approvals and questions** appear as cards above the composer and are answered in place.
-- **Sandbox per session:** the chat header picks the sandbox preset. A new session starts directly under the chosen preset. Changing an existing root session's preset requires it to be idle: its runner and background jobs stop, and the next turn uses the new settings. Subagents keep their parent's sandbox, and `--sandbox-preset` locks the choice.
-- **Settings (⚙):** default model, small and title models, default sandbox and compaction switches, saved to the global or project `opencode.json`. The merged configuration is validated after each save, and an invalid result restores the file. JSONC files with comments are opened in the editor instead of being rewritten. Everything else (providers, agents, permissions, MCP, hooks) is edited in the file.
+- **Sandbox per session:** the **Sandbox** button in the chat header opens the session's sandbox panel. A new session starts directly under the chosen preset. For a running session, the panel switches the preset, opens the preset file in the editor or reloads it, and adds, switches on or off and removes [session rules](#changing-a-sessions-sandbox): read, write or run from a folder, allow or block a host, network mode, environment variables or any other policy setting. Changes apply at once, even mid-turn, and ask first when they would stop background jobs or a running command. Subagents keep their parent's sandbox, and `--sandbox-preset` locks the preset.
+- **Settings (⚙):** default model, small and title models, default sandbox, the sandbox restart confirmation and compaction switches, saved to the global or project `opencode.json`. The merged configuration is validated after each save, and an invalid result restores the file. JSONC files with comments are opened in the editor instead of being rewritten. Everything else (providers, agents, permissions, MCP, hooks) is edited in the file.
 - **Files:** a lazily loaded tree with quick-open filename search (`Ctrl+P`), new file/folder, rename/move and delete, and a tabbed editor with line numbers, indentation keys and Ctrl+S. Saves are atomic and refuse to overwrite a file that changed on disk since it was opened (for example by the agent) unless you confirm. Clean open files reload after the agent edits them. "Attach" adds the current file to the next prompt.
 
 Click the project path in the header to open another directory or a known project. The layout switches between chat and editor on narrow screens. Text files are streamed to the browser rather than buffered on the server. The editor opens binary or non-UTF-8 files read-only or not at all.
@@ -114,6 +114,8 @@ ocmini run --auto -m provider/model "…"      # allow tools without asking
 
 - **Coding loop:** streaming replies and reasoning, file attachments, cancellation, steering, permissions and questions.
 - **Tools:** `bash`, `background_read`, `background_list`, `background_stop`, `read`, `write`, `edit`, `apply_patch`, `glob`, `grep`, `webfetch`, `todoread`, `todowrite`, `question`, `task` and `skill`.
+
+`bash` permission patterns match each command a line runs, not the line as a whole: with `{"*": "ask", "git status*": "allow"}`, the line `git status; curl … | sh` asks about `curl …` and `sh`. Commands are split at `;`, `&`, `&&`, `||`, `|`, newlines and groups, and include those inside `$(…)`, backquotes and `<(…)`. Reserved words (`if`, `do`, …), variable assignments and leading redirections are dropped, and quotes are removed from the command name, so `\rm` and `'rm'` match `rm *`. A rule written for a whole line still denies it. When a line uses syntax the splitter cannot follow exactly, such as quotes inside backquotes, and a `bash` rule could refuse one of its commands, it asks for approval of the whole line. Patterns match commands as written: wrappers such as `env`, `sudo`, `xargs` or `sh -c`, path-qualified names and names built from variables are not resolved.
 - **Sessions:** SQLite history, resume, forks, child tasks, context compaction and recovery after interruption.
 - **Providers:** OpenAI Chat Completions, OpenAI Responses and Anthropic Messages, including compatible endpoints.
 - **Project setup:** OpenCode JSON/JSONC configuration, agents, commands, skills and `AGENTS.md` instructions.
@@ -205,7 +207,7 @@ Sessions are saved in `$XDG_DATA_HOME/ocmini/ocmini.db`; refreshed credentials u
 
 History is kept unless `OCMINI_RETENTION_DAYS` enables pruning. Recovery marks interrupted work and preserves queued prompts without replaying potentially completed tool calls.
 
-Set `OPENCODE_PASSWORD` (or `OPENCODE_SERVER_PASSWORD`) to require Basic authentication with username `opencode`. The server defaults to `127.0.0.1:4096`; `--port 0` chooses a free port. `ocmini --help` lists commands. The reported version, `2.2.5-ocmini.<package version>`, identifies API compatibility.
+Set `OPENCODE_PASSWORD` (or `OPENCODE_SERVER_PASSWORD`) to require Basic authentication with username `opencode`; an empty variable counts as unset. The server defaults to `127.0.0.1:4096`; `--port 0` chooses a free port. `ocmini --help` lists commands. The reported version, `2.2.5-ocmini.<package version>`, identifies API compatibility.
 
 Async I/O uses one Tokio worker by default. Synchronous database operations hand the scheduler to another worker while they run, so database lock waits do not stall the async event loop. File operations and history loading also use the blocking pool. Set `TOKIO_WORKER_THREADS` to a positive integer to choose a different async worker count. SQLite checkpoints allow oversized journal files to shrink to 1 MiB on reuse; active transactions can temporarily exceed this size.
 
@@ -398,10 +400,51 @@ old jail, that server refuses further execution for the thread with a restart
 message. Restart the server to load the saved settings; an existing jail never
 silently continues with stale grants.
 
+### Changing a session's sandbox
+
+A root session's sandbox can change while it runs, from the browser's
+**Sandbox** panel or the terminal's `/sandbox` command. The session keeps a
+list of **rules** next to its preset settings. Rules apply after the preset, in
+order, and stay with the session across restarts and preset switches; switching
+one off restores what the preset allows. Preset files are not changed, so new
+sessions are unaffected. Each rule replaces fields (`set`) and appends to lists
+(`add`) by dotted key, like `--sandbox-set` and `--sandbox-add`, and is checked
+as a launch would check it before it is saved: a missing folder or an invalid
+policy is refused and the session keeps its current sandbox. Rules have no
+effect while the preset is `off`.
+
+```text
+/sandbox                         show the preset, numbered rules and running jobs
+/sandbox workspace-write         switch preset, keeping the rules
+/sandbox write ~/datasets        read and write a folder (also read, exec, hide)
+/sandbox allow *.github.com      allow outbound HTTPS to a host; block HOST[:PORT] denies
+/sandbox network firewall        deny all traffic except allow rules
+/sandbox env GOPATH              pass an environment variable through
+/sandbox set process_isolation=full
+/sandbox add fs.readable=["/opt/a","/opt/b"]
+/sandbox disable 2               switch rule 2 off; enable 2 and remove 2 also work
+```
+
+`~` means `${home}` and a relative path is inside `${workspace}`. A bare domain
+means TCP port 443, since domain rules match TLS connections. Allow rules only
+widen a `firewall` network whose default denies; under `isolated` networking,
+add a `network firewall` rule first. Selecting the session's current preset
+again reloads its preset file.
+
+A change applies at once, even mid-turn. The session's runners stop, ending
+their background jobs and clearing their private `/tmp`, and a command running
+at that moment fails; preview addresses can change. The next tool call starts a
+new runner with the new settings. When background jobs are running or the
+session is working, both interfaces ask first. Turn this confirmation off with
+`{"sandbox": {"preset": "workspace-write", "restart_warning": false}}` (the
+preset may be omitted), from the browser's Settings or the confirmation's
+"Don't ask again".
+
 Sandboxed sessions require Linux 6.12 or later, Landlock ABI 6, and unprivileged
 user/mount namespaces. Network mediation additionally requires `/dev/net/tun`.
 Enforcement failures refuse startup with exit 78. Approvals cannot widen a jail.
-A running jail's policy stays frozen and is inherited by its subagents; a failed runner is never
+A running jail's policy stays frozen until the session's sandbox is changed
+(see above) and is inherited by its subagents; a failed runner is never
 restarted and commands are never replayed. Caller-supplied session IDs used for
 sandbox storage must be a single path component. Reused scratch files are
 checked before writing; symlinks and hard links refuse startup. Tool output

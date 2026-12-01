@@ -62,28 +62,33 @@ fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
     difference == 0
 }
 
+/// The server password: `OPENCODE_PASSWORD`, else `OPENCODE_SERVER_PASSWORD`.
+/// An empty variable counts as unset, so it cannot switch off a password the
+/// other variable sets.
+fn server_password(lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
+    ["OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD"]
+        .into_iter()
+        .find_map(|name| lookup(name).filter(|value| !value.is_empty()))
+}
+
 async fn auth_gate(req: Request, next: Next) -> Response {
-    if let Ok(password) =
-        std::env::var("OPENCODE_PASSWORD").or_else(|_| std::env::var("OPENCODE_SERVER_PASSWORD"))
-    {
-        if !password.is_empty() {
-            use base64::Engine;
-            let expected = format!("opencode:{password}");
-            let supplied = req
-                .headers()
-                .get(header::AUTHORIZATION)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.split_once(' '))
-                .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("basic"))
-                .and_then(|(_, data)| base64::engine::general_purpose::STANDARD.decode(data).ok())
-                .unwrap_or_default();
-            if !constant_time_equal(expected.as_bytes(), &supplied) {
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    [(header::WWW_AUTHENTICATE, "Basic realm=\"opencode\", charset=\"UTF-8\"")],
-                    Json(if req.uri().path().starts_with("/api/") {json!({"_tag":"UnauthorizedError","message":"Authentication required"})} else {json!({"name": "UnauthorizedError", "data": {"message": "Authentication required"}})}),
-                ).into_response();
-            }
+    if let Some(password) = server_password(|name| std::env::var(name).ok()) {
+        use base64::Engine;
+        let expected = format!("opencode:{password}");
+        let supplied = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split_once(' '))
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("basic"))
+            .and_then(|(_, data)| base64::engine::general_purpose::STANDARD.decode(data).ok())
+            .unwrap_or_default();
+        if !constant_time_equal(expected.as_bytes(), &supplied) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(header::WWW_AUTHENTICATE, "Basic realm=\"opencode\", charset=\"UTF-8\"")],
+                Json(if req.uri().path().starts_with("/api/") {json!({"_tag":"UnauthorizedError","message":"Authentication required"})} else {json!({"name": "UnauthorizedError", "data": {"message": "Authentication required"}})}),
+            ).into_response();
         }
     }
     next.run(req).await
@@ -1136,6 +1141,25 @@ mod tests {
         );
         assert!(percent_decode("%2G").is_err());
         assert!(percent_decode("%FF").is_err());
+    }
+
+    #[test]
+    fn an_empty_password_variable_does_not_disable_the_other() {
+        fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+            move |name| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned())
+            }
+        }
+        let (primary, fallback) = ("OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD");
+        let both = server_password(env(&[(primary, "first"), (fallback, "second")]));
+        assert_eq!(both.as_deref(), Some("first"));
+        let empty_primary = server_password(env(&[(primary, ""), (fallback, "second")]));
+        assert_eq!(empty_primary.as_deref(), Some("second"));
+        assert_eq!(server_password(env(&[(primary, ""), (fallback, "")])), None);
+        assert_eq!(server_password(env(&[])), None);
     }
 
     #[test]

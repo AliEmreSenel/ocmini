@@ -224,6 +224,7 @@ impl Effects {
                 self.end(session);
                 Value::Null
             }
+            "running_jobs" => json!(crate::shell::running_jobs(session)),
 
             "discard" => {
                 self.discard(session, handle);

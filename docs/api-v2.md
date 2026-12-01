@@ -10,7 +10,7 @@ The existing Rust engine, SQLite transcript store, hooks, provider protocols, st
 
 ## Discovery, authentication and catalogs
 
-GET /api/info returns version, pid, urls and paths.tmp. OPENCODE_PASSWORD takes precedence over OPENCODE_SERVER_PASSWORD. A nonempty configured password requires UTF-8 HTTP Basic credentials for user opencode, including on discovery and event requests. V2 authentication and operation errors use tagged JSON objects with _tag and message.
+GET /api/info returns version, pid, urls and paths.tmp. OPENCODE_PASSWORD takes precedence over OPENCODE_SERVER_PASSWORD; an empty variable counts as unset. A nonempty configured password requires UTF-8 HTTP Basic credentials for user opencode, including on discovery and event requests. V2 authentication and operation errors use tagged JSON objects with _tag and message.
 
 GET /api/model, /api/provider, /api/agent, /api/skill and /api/command return location-scoped catalogs. The query key is location[directory], with a canonical absolute directory. Catalogs use {location, data}; model/agent/skill IDs and variants follow v2 shapes. Only connected providers contribute selectable models. Existing provider discovery and supported Chat Completions, Responses and Anthropic transports remain shared with CLI use.
 
@@ -31,7 +31,7 @@ checks that the destination directory is readable before changing the saved
 location; an inaccessible destination fails the move. Subsequent tools resolve
 relative paths from the new location. Moving does not add filesystem grants.
 
-Sandbox selection and effective settings persist in the existing session record.
+Sandbox selection, effective settings and the session's switchable rules persist in the existing session record.
 Restarts and resumed input retain the last settings, including CLI additions;
 workspace defaults only select a policy for sessions without saved settings.
 Explicit CLI additions update the saved settings, while a different preset

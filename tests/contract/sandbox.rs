@@ -1370,3 +1370,187 @@ async fn presets_follow_each_session_workspace_and_explicit_user_toolchain_paths
     assert!(output.contains("STARTUP_WORKSPACE_BLOCKED"), "{output}");
     assert!(!output.contains("FIRST_WORKSPACE_SECRET"), "{output}");
 }
+
+#[cfg(feature = "web")]
+#[tokio::test]
+async fn session_rules_apply_mid_turn_stop_jobs_and_switch_off_again() {
+    let (release, gate) = oneshot::channel();
+    let read = |id: &str| {
+        tool_script(
+            "bash",
+            json!({"command":"cat \"$HOME/outside/secret\" || echo READ_DENIED"}),
+            id,
+        )
+    };
+    let mut held = read("after_change");
+    held.gate = Some(gate);
+    let mut provider = Provider::start(vec![
+        tool_script(
+            "shell",
+            json!({"command":"exec sleep 30","background":true}),
+            "background_job",
+        ),
+        held,
+        text_script("Done", ""),
+        read("after_disable"),
+        text_script("Done", ""),
+    ])
+    .await;
+    let server = TestServer::start(&provider, json!({"sandbox":"workspace-write"})).await;
+    std::fs::create_dir(server.root.path().join("outside")).unwrap();
+    std::fs::write(server.root.path().join("outside/secret"), "HOST_SECRET").unwrap();
+    let sid = server.session(allow()).await;
+    let url = format!("{}/web/api/session/{sid}/sandbox", server.url);
+    let put = |body: Value| server.client.put(&url).json(&body).send();
+    let output = |messages: &[Value], id: &str| -> String {
+        messages
+            .iter()
+            .flat_map(|m| m["parts"].as_array().unwrap())
+            .find(|p| p["callID"] == id)
+            .unwrap_or_else(|| panic!("no {id} part"))["state"]["output"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+
+    let mut events = server.events_at("/api/event").await;
+    server
+        .post(
+            &format!("/api/session/{sid}/prompt"),
+            &json!({"text":"Work"}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    // The second model request means the background job's call finished; its
+    // reply is held, so the turn stays busy while the rules change.
+    provider.request().await;
+    provider.request().await;
+    let messages = server.messages(&sid).await;
+    let part = messages
+        .iter()
+        .flat_map(|m| m["parts"].as_array().unwrap())
+        .find(|p| p["callID"] == "background_job")
+        .unwrap();
+    let pid = part["state"]["metadata"]["pid"].as_i64().expect("pid") as i32;
+    let state: Value = server
+        .client
+        .get(&url)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(state["jobs"], 1, "{state}");
+    assert_eq!(state["busy"], true, "{state}");
+    assert_eq!(state["rules"], json!([]));
+
+    for (body, needle) in [
+        (
+            json!({"rules":[{"add":{"fs.readable":["${home}/missing"]}}]}),
+            "missing",
+        ),
+        (json!({"rules":[{"set":{"off":true}}]}), "off"),
+        (json!({"rules":[{}]}), "at least one"),
+    ] {
+        let response = put(body.clone()).await.unwrap();
+        let status = response.status();
+        let text = response.text().await.unwrap();
+        assert_eq!(status, 400, "{body}: {text}");
+        assert!(text.contains(needle), "{body}: {text}");
+    }
+    assert_eq!(
+        unsafe { libc::kill(pid, 0) },
+        0,
+        "refused changes keep the runner"
+    );
+
+    let rule = json!({"add":{"fs.readable":["${home}/outside"]}});
+    let changed: Value = put(json!({"rules":[rule]}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(changed["summaries"], json!(["Read ${home}/outside"]));
+    assert_eq!(changed["rules"][0]["enabled"], true);
+    assert_eq!(changed["jobs"], 0, "{changed}");
+    // The job's runner is gone too, so where PID 1 never reaps orphans (as in
+    // CI containers) the killed job stays a zombie.
+    let running = || {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+            !stat
+                .rsplit_once(") ")
+                .is_some_and(|(_, rest)| rest.starts_with('Z'))
+        })
+    };
+    let stopped = tokio::time::timeout(Duration::from_secs(3), async {
+        while running() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok();
+    assert!(stopped, "the old runner's background job {pid} survived");
+
+    // The held call runs in the new runner, within the same turn.
+    release.send(()).unwrap();
+    events.through("session.execution.succeeded").await;
+    let messages = server.messages(&sid).await;
+    assert!(
+        output(&messages, "after_change").contains("HOST_SECRET"),
+        "{}",
+        output(&messages, "after_change")
+    );
+    let saved: Value = server
+        .get(&format!("/session/{sid}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(saved["ocminiSandbox"]["rules"][0]["add"], rule["add"]);
+
+    let off: Value = put(json!({"rules":[{"enabled":false,"add":rule["add"]}]}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(off["rules"][0]["enabled"], false);
+    server
+        .post(
+            &format!("/session/{sid}/message"),
+            &prompt("msg_rule_off", "Read again"),
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let after = output(&server.messages(&sid).await, "after_disable");
+    assert!(
+        after.contains("READ_DENIED") && !after.contains("HOST_SECRET"),
+        "{after}"
+    );
+
+    // A preset switch keeps the session's rules.
+    let switched: Value = put(json!({"preset":"read-only"}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(switched["effective"], "read-only");
+    assert_eq!(switched["rules"], off["rules"]);
+}

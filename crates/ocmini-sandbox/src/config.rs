@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 mod paths;
 pub use paths::PathContext;
 mod overrides;
-pub use overrides::Overrides;
+pub use overrides::{network_block, Overrides, SessionRule};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -322,9 +322,15 @@ pub struct Policy {
 pub struct Settings {
     pub preset: String,
     pub config: Value,
+    /// The session's switchable rules, applied after `config` in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<SessionRule>,
 }
 
 impl Settings {
+    /// Applies process overrides to the saved `config`, then validates it
+    /// with the enabled rules on top. An `off` preset has no policy for rules
+    /// to change, so they are kept but have no effect.
     pub fn apply(
         &mut self,
         context: &PathContext,
@@ -335,7 +341,32 @@ impl Settings {
             return Err("Saved sandbox settings must have resolved inheritance".into());
         }
         overrides.apply(&mut self.config)?;
-        validate(&self.preset, self.config.clone(), context)
+        let mut config = self.config.clone();
+        let mut ruled = false;
+        if !self.is_off() {
+            for rule in &self.rules {
+                rule.check()?;
+                if rule.enabled {
+                    rule.apply(&mut config)?;
+                    ruled = true;
+                }
+            }
+        }
+        let result = validate(&self.preset, config, context);
+        match result {
+            // Name the rules when the preset alone is valid.
+            Err(error) if ruled && validate(&self.preset, self.config.clone(), context).is_ok() => {
+                Err(format!(
+                    "{error} (from this session's rules; switch off the ones that do not fit the {} preset)",
+                    self.preset
+                ))
+            }
+            result => result,
+        }
+    }
+
+    pub fn is_off(&self) -> bool {
+        self.preset == "off" || self.config.get("off") == Some(&Value::Bool(true))
     }
 }
 
@@ -453,6 +484,7 @@ fn inspect_folder(
                 Settings {
                     preset: name.clone(),
                     config: value,
+                    rules: Vec::new(),
                 },
                 policy,
             ));
@@ -535,6 +567,15 @@ fn resolve(
     Ok(child)
 }
 fn validate(name: &str, value: Value, context: &PathContext) -> Result<Option<Policy>, String> {
+    for direction in ["inbound", "outbound"] {
+        if value["network"][direction].is_object()
+            && value["network"][direction].get("default").is_none()
+        {
+            return Err(format!(
+                "Preset {name}: network.{direction} has rules but no default; rules that allow or block traffic need a firewall network"
+            ));
+        }
+    }
     let raw: Raw =
         serde_json::from_value(value.clone()).map_err(|e| format!("Preset {name}: {e}"))?;
     if raw.off == Some(false) {
@@ -624,7 +665,9 @@ fn validate(name: &str, value: Value, context: &PathContext) -> Result<Option<Po
         ));
     }
     if net.mode == NetMode::Isolated && (net.inbound.is_some() || net.outbound.is_some()) {
-        return Err(format!("Preset {name}: isolated mode refuses rules"));
+        return Err(format!(
+            "Preset {name}: isolated mode refuses rules; use firewall mode to allow chosen traffic"
+        ));
     }
     let mut network = Network {
         mode: net.mode,
@@ -734,6 +777,22 @@ fn cidr_contains(network: IpAddr, prefix: u8, ip: IpAddr) -> bool {
     }
 }
 impl Policy {
+    /// Every granted path must exist when a runner starts. Checking before a
+    /// change is saved names the missing path instead of refusing a later launch.
+    pub fn check_paths(&self) -> Result<(), String> {
+        for path in self
+            .fs
+            .readable
+            .iter()
+            .chain(&self.fs.writable)
+            .chain(&self.fs.exec)
+            .chain(&self.fs.hide)
+        {
+            std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        Ok(())
+    }
+
     pub fn environment(
         &self,
         inherited: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
@@ -864,6 +923,68 @@ mod tests {
     }
     fn base() -> Value {
         json!({"fs":{"readable":["/usr"],"writable":[],"exec":["/usr/bin"]},"env":{"clear":true},"network":{"mode":"isolated"}})
+    }
+    #[test]
+    fn session_rules_apply_in_order_and_only_when_enabled_and_active() {
+        let context = PathContext::current(Path::new("/workspace")).unwrap();
+        let settings = |preset: &str, config: Value, rules: Value| Settings {
+            preset: preset.into(),
+            config,
+            rules: serde_json::from_value(rules).unwrap(),
+        };
+        let unchanged = settings("custom", base(), json!([]));
+        assert_eq!(
+            serde_json::to_value(&unchanged).unwrap(),
+            json!({"preset":"custom","config":base()}),
+            "sessions without rules save what older versions read"
+        );
+        let mut ruled = settings(
+            "custom",
+            base(),
+            json!([
+                {"enabled":true,"add":{"fs.readable":["/opt"]}},
+                {"enabled":false,"add":{"fs.writable":["/opt"]}},
+                {"set":{"network":crate::config::network_block("firewall")}},
+                {"add":{"network.outbound.allow":{"protocol":"tcp","destination":"10.0.0.1","port":22}}}
+            ]),
+        );
+        let policy = ruled
+            .apply(&context, &Overrides::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            policy.fs.readable,
+            [PathBuf::from("/usr"), PathBuf::from("/opt")]
+        );
+        assert!(policy.fs.writable.is_empty(), "disabled rules do nothing");
+        assert_eq!(policy.network.mode, NetMode::Firewall);
+        assert_eq!(policy.network.outbound.allow.len(), 1);
+        assert_eq!(
+            ruled.config,
+            base(),
+            "rules never change the saved preset settings"
+        );
+
+        let mut off = settings(
+            "off",
+            json!({"off":true}),
+            json!([{"add":{"fs.readable":["/opt"]}}]),
+        );
+        assert!(off
+            .apply(&context, &Overrides::default())
+            .unwrap()
+            .is_none());
+
+        let mut misfit = settings(
+            "custom",
+            base(),
+            json!([{"add":{"network.outbound.allow":{"destination":"10.0.0.1"}}}]),
+        );
+        let error = misfit.apply(&context, &Overrides::default()).unwrap_err();
+        assert!(error.contains("firewall network"), "{error}");
+        assert!(error.contains("this session's rules"), "{error}");
+        let mut reserved = settings("custom", base(), json!([{"set":{"off":true}}]));
+        assert!(reserved.apply(&context, &Overrides::default()).is_err());
     }
     #[test]
     fn off_presets_refuse_an_explicit_false_flag() {

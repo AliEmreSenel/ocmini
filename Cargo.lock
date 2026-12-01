@@ -1104,6 +1104,7 @@ dependencies = [
  "futures",
  "glob",
  "libc",
+ "memchr",
  "ocmini-sandbox",
  "ocmini-tools",
  "rand 0.9.5",
@@ -1116,9 +1117,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
- "unicode-width",
  "walkdir",
- "yaml_serde",
 ]
 
 [[package]]
@@ -1185,13 +1184,11 @@ dependencies = [
  "clap",
  "crossterm",
  "futures",
- "libc",
  "ocmini-core",
  "reqwest",
  "serde_json",
  "tempfile",
  "tokio",
- "tokio-util",
  "unicode-segmentation",
  "unicode-width",
 ]
