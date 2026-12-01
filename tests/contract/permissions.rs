@@ -119,6 +119,91 @@ async fn an_always_approval_can_be_revoked_by_the_session_policy() {
 }
 
 #[tokio::test]
+async fn bash_rules_apply_to_every_command_of_a_compound_line() {
+    let provider = Provider::start(vec![
+        tool_script(
+            "bash",
+            json!({"command":"echo ok > out && echo hidden >> out"}),
+            "call_compound",
+        ),
+        text_script("Asked", ""),
+        tool_script(
+            "bash",
+            json!({"command":"echo ok && rm -f victim"}),
+            "call_denied",
+        ),
+        text_script("Denied", ""),
+    ])
+    .await;
+    let server = TestServer::start(&provider, json!({})).await;
+    std::fs::write(server.directory.join("victim"), "keep").unwrap();
+    let sid = server
+        .session(json!([
+            {"permission":"*","pattern":"*","action":"allow"},
+            {"permission":"bash","pattern":"*","action":"ask"},
+            {"permission":"bash","pattern":"echo ok*","action":"allow"},
+            {"permission":"bash","pattern":"rm *","action":"deny"}
+        ]))
+        .await;
+    let mut events = server.events().await;
+    server
+        .post(
+            &format!("/session/{sid}/prompt_async"),
+            &prompt("msg_compound", "Run both"),
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    // The allowed first command does not approve the second one.
+    let asked = events.through("permission.asked").await.pop().unwrap();
+    assert_eq!(
+        asked["properties"]["patterns"],
+        json!(["echo hidden >> out"])
+    );
+    let request = asked["properties"]["id"].as_str().unwrap();
+    server
+        .post(
+            &format!("/permission/{request}/reply"),
+            &json!({"reply":"reject"}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    events.through("session.idle").await;
+    assert!(!server.directory.join("out").exists());
+    // A deny rule for a later command refuses the line without asking.
+    server
+        .post(
+            &format!("/session/{sid}/message"),
+            &prompt("msg_denied", "Run the cleanup"),
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(server.directory.join("victim")).unwrap(),
+        "keep"
+    );
+    let messages = server.messages(&sid).await;
+    let denied = messages
+        .iter()
+        .flat_map(|message| message["parts"].as_array().unwrap())
+        .find(|part| part["callID"] == "call_denied")
+        .unwrap();
+    assert_eq!(denied["state"]["status"], "error");
+    assert!(denied["state"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("denied for rm -f victim"));
+}
+
+#[tokio::test]
 async fn permissions_and_questions_resume_the_actual_tool_loop() {
     let provider = Provider::start(vec![
         tool_script("bash", json!({"command": "printf TOOL_SENTINEL", "description": "Print a test marker"}), "call_bash"),

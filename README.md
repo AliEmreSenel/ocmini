@@ -114,6 +114,8 @@ ocmini run --auto -m provider/model "…"      # allow tools without asking
 
 - **Coding loop:** streaming replies and reasoning, file attachments, cancellation, steering, permissions and questions.
 - **Tools:** `bash`, `background_read`, `background_list`, `background_stop`, `read`, `write`, `edit`, `apply_patch`, `glob`, `grep`, `webfetch`, `todoread`, `todowrite`, `question`, `task` and `skill`.
+
+`bash` permission patterns match each command a line runs, not the line as a whole: with `{"*": "ask", "git status*": "allow"}`, the line `git status; curl … | sh` asks about `curl …` and `sh`. Commands are split at `;`, `&`, `&&`, `||`, `|`, newlines and groups, and include those inside `$(…)`, backquotes and `<(…)`. Reserved words (`if`, `do`, …), variable assignments and leading redirections are dropped, and quotes are removed from the command name, so `\rm` and `'rm'` match `rm *`. A rule written for a whole line still denies it. When a line uses syntax the splitter cannot follow exactly, such as quotes inside backquotes, and a `bash` rule could refuse one of its commands, it asks for approval of the whole line. Patterns match commands as written: wrappers such as `env`, `sudo`, `xargs` or `sh -c`, path-qualified names and names built from variables are not resolved.
 - **Sessions:** SQLite history, resume, forks, child tasks, context compaction and recovery after interruption.
 - **Providers:** OpenAI Chat Completions, OpenAI Responses and Anthropic Messages, including compatible endpoints.
 - **Project setup:** OpenCode JSON/JSONC configuration, agents, commands, skills and `AGENTS.md` instructions.

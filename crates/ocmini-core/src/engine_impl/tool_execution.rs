@@ -690,6 +690,9 @@ async fn execute_authorized_tool(
                 }
             }
             let (permission, patterns) = input.permission(name, &permission_paths);
+            if tools::Builtin::from_name(name) == Some(tools::Builtin::Bash) {
+                check_shell_line(ctx, &rules, name, input.args(), &patterns).await?;
+            }
             for pattern in patterns {
                 check_permission(ctx, &rules, permission, &pattern, name, input.args()).await?;
             }
@@ -761,6 +764,42 @@ async fn execute_authorized_tool(
     })
     .await
     .map_err(Into::into)
+}
+
+/// Checks for a bash command line as a whole; its `patterns` are the commands
+/// it runs. A rule written for the whole line still denies it. A line the
+/// splitter cannot follow may hide a command from the per-command checks, so
+/// it asks when any bash rule could refuse a command, unless the exact line
+/// was already approved for the session. Both go through the decision hook.
+async fn check_shell_line(
+    ctx: &ToolCtx,
+    rules: &[PermissionRule],
+    tool: &str,
+    args: &Value,
+    patterns: &[String],
+) -> Result<(), OperationError> {
+    let line = args["command"].as_str().unwrap_or_default();
+    let split = patterns.len() != 1 || patterns[0] != line;
+    if split && crate::permission::decide(rules, "bash", line) == PermissionAction::Deny {
+        check_permission(ctx, rules, "bash", line, tool, args).await?;
+    }
+    let bash_rule = |rule: &PermissionRule| crate::permission::matches(&rule.permission, "bash");
+    let restricted = rules
+        .iter()
+        .any(|rule| rule.action != PermissionAction::Allow && bash_rule(rule));
+    let approved = rules.iter().any(|rule| {
+        rule.action == PermissionAction::Allow && rule.pattern == line && bash_rule(rule)
+    });
+    if restricted && !approved && !tools::shell_syntax::split(line).complete {
+        let mut asking = rules.to_vec();
+        asking.push(PermissionRule {
+            permission: "bash".into(),
+            pattern: "*".into(),
+            action: PermissionAction::Ask,
+        });
+        check_permission(ctx, &asking, "bash", line, tool, args).await?;
+    }
+    Ok(())
 }
 
 async fn check_permission(

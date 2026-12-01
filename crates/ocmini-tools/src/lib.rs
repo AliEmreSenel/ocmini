@@ -7,6 +7,7 @@ pub mod patch;
 pub mod process_group;
 pub mod search;
 pub mod shell;
+pub mod shell_syntax;
 pub mod types;
 pub mod web;
 pub use process_group as process;
