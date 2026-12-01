@@ -40,6 +40,41 @@ unsafe fn waitpid_retry(pid: i32) -> i32 {
     }
 }
 
+impl Child {
+    /// Asks the runner to stop (SIGTERM), so it can end its background jobs,
+    /// and waits up to `grace` for it before dropping, which sends SIGKILL.
+    /// Without a PID namespace, jobs in their own process groups would
+    /// otherwise outlive a killed runner.
+    pub fn terminate(self, grace: std::time::Duration) {
+        let deadline = std::time::Instant::now() + grace;
+        unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.pidfd.as_raw_fd(),
+                libc::SIGTERM,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            );
+            // A pidfd becomes readable when its process exits.
+            let mut exited = libc::pollfd {
+                fd: self.pidfd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            loop {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                let rc = libc::poll(
+                    &mut exited,
+                    1,
+                    left.as_millis().min(i32::MAX as u128) as i32,
+                );
+                if rc >= 0 || *libc::__errno_location() != libc::EINTR {
+                    break;
+                }
+            }
+        }
+    }
+}
 impl Drop for Child {
     fn drop(&mut self) {
         unsafe {

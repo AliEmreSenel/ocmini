@@ -31,7 +31,7 @@ checks that the destination directory is readable before changing the saved
 location; an inaccessible destination fails the move. Subsequent tools resolve
 relative paths from the new location. Moving does not add filesystem grants.
 
-Sandbox selection and effective settings persist in the existing session record.
+Sandbox selection, effective settings and the session's switchable rules persist in the existing session record.
 Restarts and resumed input retain the last settings, including CLI additions;
 workspace defaults only select a policy for sessions without saved settings.
 Explicit CLI additions update the saved settings, while a different preset

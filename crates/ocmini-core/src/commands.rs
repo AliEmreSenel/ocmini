@@ -130,8 +130,8 @@ pub const LOCAL_COMMANDS: &[LocalCommand] = &[
     },
     LocalCommand {
         name: "sandbox",
-        description: "Show or switch sandbox preset",
-        arguments: Some("[preset]"),
+        description: "Show or change the sandbox preset and rules",
+        arguments: Some("[preset | rule]"),
         shortcut: None,
         action: LocalAction::Sandbox,
     },

@@ -133,9 +133,14 @@ pub fn sandbox_choices(app: &App, config: &crate::config::Config) -> Result<Valu
                 "Unknown sandbox preset: {default}"
             )));
         }
-        Ok(
-            json!({"available":true,"presets":presets,"default":default,"forced":app.sandbox.forced()}),
-        )
+        Ok(json!({
+            "available": true,
+            "presets": presets,
+            "default": default,
+            "forced": app.sandbox.forced(),
+            "folder": app.sandbox.folder(),
+            "restartWarning": config.sandbox_restart_warning(),
+        }))
     }
     #[cfg(not(feature = "sandbox"))]
     {
@@ -143,7 +148,14 @@ pub fn sandbox_choices(app: &App, config: &crate::config::Config) -> Result<Valu
         config
             .check_sandbox_support()
             .map_err(OperationError::invalid)?;
-        Ok(json!({"available":false,"presets":["off"],"default":"off","forced":null}))
+        Ok(json!({
+            "available": false,
+            "presets": ["off"],
+            "default": "off",
+            "forced": null,
+            "folder": null,
+            "restartWarning": config.sandbox_restart_warning(),
+        }))
     }
 }
 
@@ -163,18 +175,39 @@ pub fn sandbox_settings(app: &App, directory: &str, preset: &str) -> Result<Valu
     }
 }
 
-/// Changes an idle root session's sandbox for its next turn.
+/// Switches a root session's sandbox preset, keeping its rules.
 pub fn select_sandbox(app: &App, session: &Session, preset: &str) -> Result<Value, OperationError> {
+    update_sandbox(app, session, Some(preset), None)
+}
+
+/// Changes a root session's preset, its switchable rules, or both, and moves
+/// the session onto the result at once: its sandbox restarts, stopping
+/// background jobs, and a command running at that moment fails. Returns the
+/// new saved settings.
+pub fn update_sandbox(
+    app: &App,
+    session: &Session,
+    preset: Option<&str>,
+    rules: Option<Value>,
+) -> Result<Value, OperationError> {
     #[cfg(feature = "sandbox")]
-    return crate::blocking::run(|| app.sandbox.select(session, preset, app));
+    return crate::blocking::run(|| app.sandbox.update(session, preset, rules, app));
     #[cfg(not(feature = "sandbox"))]
     {
-        let settings = sandbox_settings(app, &session.directory, preset)?;
         if session.parent_id.is_some() {
             return Err(OperationError::invalid(
                 "A subagent session uses its parent's sandbox",
             ));
         }
+        if rules.is_some() {
+            return Err(OperationError::invalid(
+                "Sandbox rules need a build with the sandbox feature",
+            ));
+        }
+        let Some(preset) = preset else {
+            return Ok(session.sandbox.clone().unwrap_or(Value::Null));
+        };
+        let settings = sandbox_settings(app, &session.directory, preset)?;
         app.store.mutate_session(&session.id, |current| {
             if current.sandbox.as_ref() == Some(&settings) {
                 return Ok(false);
@@ -184,6 +217,80 @@ pub fn select_sandbox(app: &App, session: &Session, preset: &str) -> Result<Valu
         })?;
         Ok(settings)
     }
+}
+
+/// The session whose saved settings a session's sandbox follows.
+pub fn sandbox_root(app: &App, session: &Session) -> Result<Session, OperationError> {
+    let mut root = session.clone();
+    let mut seen = std::collections::HashSet::new();
+    while let Some(parent) = root.parent_id.clone() {
+        if !seen.insert(parent.clone()) {
+            return Err(OperationError::invalid("Session ancestry contains a cycle"));
+        }
+        root = app
+            .store
+            .get_session(&parent)?
+            .ok_or_else(|| OperationError::not_found("Parent session not found"))?;
+    }
+    Ok(root)
+}
+
+/// What clients show about a session's sandbox: [`sandbox_choices`] for its
+/// directory, the root's saved preset (null before its first turn), the
+/// preset and switchable rules it runs with, and what a change would stop.
+/// Subagents report their root's sandbox with `root: false`.
+pub async fn sandbox_state(app: &App, session: &Session) -> Result<Value, OperationError> {
+    let (mut value, root) = crate::blocking::run(|| -> Result<_, OperationError> {
+        let root = sandbox_root(app, session)?;
+        let config =
+            crate::config::Config::load_for(&root.directory).map_err(OperationError::invalid)?;
+        let mut value = sandbox_choices(app, &config)?;
+        value["preset"] = root
+            .sandbox
+            .as_ref()
+            .and_then(|saved| saved.get("preset").cloned())
+            .unwrap_or(Value::Null);
+        value["root"] = json!(session.parent_id.is_none());
+        value["rootID"] = json!(root.id);
+        value["busy"] = json!(app.store.is_busy(&root.id)?);
+        value["rules"] = json!([]);
+        value["summaries"] = json!([]);
+        value["effective"] = value["default"].clone();
+        value["off"] = json!(value["effective"] == "off");
+        #[cfg(feature = "sandbox")]
+        match app.sandbox.effective(&root) {
+            Ok(settings) => {
+                value["effective"] = settings["preset"].clone();
+                value["off"] =
+                    json!(settings["preset"] == "off" || settings["config"]["off"] == true);
+                value["summaries"] = json!(crate::sandbox::describe(&settings["rules"]));
+                value["rules"] = settings.get("rules").cloned().unwrap_or(json!([]));
+                value["config"] = settings["config"].clone();
+            }
+            Err(error) => value["error"] = json!(error.message),
+        }
+        Ok((value, root))
+    })?;
+    value["jobs"] = json!(sandbox_jobs(app, &root).await?);
+    Ok(value)
+}
+
+/// Background jobs, inside or outside a sandbox, that changing `root`'s
+/// sandbox would stop.
+pub async fn sandbox_jobs(app: &App, root: &Session) -> Result<usize, OperationError> {
+    let host = crate::blocking::run(|| -> Result<usize, OperationError> {
+        let mut ids = vec![root.id.clone()];
+        let mut at = 0;
+        while at < ids.len() {
+            ids.extend(app.store.children(&ids[at])?.into_iter().map(|c| c.id));
+            at += 1;
+        }
+        Ok(ids.iter().map(|id| crate::tools::running_jobs(id)).sum())
+    })?;
+    #[cfg(feature = "sandbox")]
+    return Ok(host + app.sandbox.running_jobs(&root.id).await);
+    #[cfg(not(feature = "sandbox"))]
+    Ok(host)
 }
 
 fn prepare_sandbox(app: &App, session: &mut Session) -> Result<(), OperationError> {
@@ -666,8 +773,9 @@ where
     for (session, scoped) in sessions.iter().zip(&scopes) {
         crate::tools::cancel_background_jobs(&session.id);
         app.effects.end(&session.id);
+        // Ending a runner waits briefly for it to stop its background jobs.
         #[cfg(feature = "sandbox")]
-        app.sandbox.end(&session.id);
+        crate::blocking::run(|| app.sandbox.end(&session.id));
         let context = json!({"directory":session.directory,"sessionID":session.id,"parentID":session.parent_id});
         scoped
             .hooks

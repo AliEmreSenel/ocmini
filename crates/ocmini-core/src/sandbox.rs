@@ -3,7 +3,7 @@ use crate::{
     config::Config,
     types::{OperationError, Session},
 };
-use ocmini_sandbox::config::{Overrides, Policy, Settings};
+use ocmini_sandbox::config::{Overrides, Policy, SessionRule, Settings};
 #[cfg(target_os = "linux")]
 use ocmini_sandbox::wire::{self, Control};
 use serde_json::Value;
@@ -108,17 +108,7 @@ impl Registry {
             )
             .map_err(|e| OperationError::sandbox_refused(ocmini_sandbox::refusal(e)))?,
         };
-        #[cfg(not(target_os = "linux"))]
-        if policy.is_some() {
-            return Err(OperationError::sandbox_refused(ocmini_sandbox::refusal(
-                "sandbox requires Linux",
-            )));
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(policy) = &policy {
-            ocmini_sandbox::jail::probe(policy)
-                .map_err(|e| OperationError::sandbox_refused(ocmini_sandbox::refusal(e)))?;
-        }
+        launchable(&policy)?;
         let saved = serde_json::to_value(settings)
             .map_err(|e| OperationError::sandbox_refused(ocmini_sandbox::refusal(e.to_string())))?;
         Ok((Arc::new(saved), policy))
@@ -138,6 +128,10 @@ impl Registry {
         }
         names.sort();
         Ok(names)
+    }
+    /// Where preset files live.
+    pub fn folder(&self) -> &std::path::Path {
+        &self.folder
     }
     /// A process-wide `--sandbox-preset` that every session must use.
     pub fn forced(&self) -> Option<&str> {
@@ -174,26 +168,80 @@ impl Registry {
         let policy = settings
             .clone()
             .apply(&context, &self.overrides)
-            .map_err(|e| OperationError::sandbox_refused(ocmini_sandbox::refusal(e)))?;
-        #[cfg(not(target_os = "linux"))]
-        if policy.is_some() {
-            return Err(OperationError::sandbox_refused(ocmini_sandbox::refusal(
-                "sandbox requires Linux",
-            )));
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(policy) = &policy {
-            ocmini_sandbox::jail::probe(policy)
-                .map_err(|e| OperationError::sandbox_refused(ocmini_sandbox::refusal(e)))?;
-        }
+            .map_err(refused)?;
+        launchable(&policy)?;
         Ok(saved)
     }
-    /// Changes an idle root session's saved sandbox. Its runner (and any
-    /// background jobs) stops; the next turn starts from the new settings.
-    pub fn select(
+    /// The settings a root session launches with: its saved settings, or the
+    /// default preset's for a session that has not run yet.
+    fn current(&self, session: &Session) -> Result<Settings, OperationError> {
+        let saved = session.sandbox.as_ref().filter(|saved| {
+            self.preset
+                .as_deref()
+                .is_none_or(|name| saved["preset"].as_str() == Some(name))
+        });
+        if let Some(saved) = saved {
+            return serde_json::from_value(saved.clone())
+                .map_err(|e| refused(format!("Invalid saved sandbox settings: {e}")));
+        }
+        let config = Config::load_for(&session.directory).map_err(OperationError::invalid)?;
+        let preset = self.default_preset(&config).map_err(refused)?;
+        self.preset_settings(&session.directory, preset)
+    }
+    fn preset_settings(&self, directory: &str, preset: &str) -> Result<Settings, OperationError> {
+        if let Some(forced) = self.preset.as_deref().filter(|forced| *forced != preset) {
+            return Err(OperationError::invalid(format!(
+                "This server was started with --sandbox-preset {forced}"
+            )));
+        }
+        let context = ocmini_sandbox::config::PathContext::current(std::path::Path::new(directory))
+            .map_err(refused)?;
+        ocmini_sandbox::config::load_settings(&self.folder, preset, &context, &Overrides::default())
+            .map(|(settings, _)| settings)
+            .map_err(refused)
+    }
+    /// The saved settings a root session launches with now.
+    pub fn effective(&self, session: &Session) -> Result<Value, OperationError> {
+        serde_json::to_value(self.current(session)?).map_err(|e| refused(e.to_string()))
+    }
+    /// Changes a root session's preset, its switchable rules, or both. A new
+    /// preset keeps the session's rules unless `rules` replaces them.
+    pub fn update(
         &self,
         session: &Session,
-        preset: &str,
+        preset: Option<&str>,
+        rules: Option<Value>,
+        app: &crate::engine::App,
+    ) -> Result<Value, OperationError> {
+        let rules = rules
+            .map(|rules| {
+                serde_json::from_value::<Vec<SessionRule>>(rules)
+                    .map_err(|e| OperationError::invalid(format!("Invalid sandbox rules: {e}")))
+            })
+            .transpose()?;
+        let mut settings = match preset {
+            Some(preset) => {
+                let mut settings = self.preset_settings(&session.directory, preset)?;
+                // Selecting a preset also recovers from unreadable saved settings.
+                settings.rules = self.current(session).map(|s| s.rules).unwrap_or_default();
+                settings
+            }
+            None => self.current(session)?,
+        };
+        if let Some(rules) = rules {
+            settings.rules = rules;
+        }
+        self.replace(session, settings, app)
+    }
+    /// Saves a root session's new settings after checking them as a launch
+    /// would, and moves its tree onto them at once. Runners under the old
+    /// policy stop with their background jobs; a busy session gets a new
+    /// runner immediately, an idle one when its next turn starts. A command
+    /// running at that moment fails rather than finishing under old grants.
+    fn replace(
+        &self,
+        session: &Session,
+        mut settings: Settings,
         app: &crate::engine::App,
     ) -> Result<Value, OperationError> {
         if session.parent_id.is_some() {
@@ -201,29 +249,92 @@ impl Registry {
                 "A subagent session uses its parent's sandbox",
             ));
         }
-        let settings = self.settings_for(&session.directory, preset)?;
-        let mut tree = vec![session.id.clone()];
-        let mut at = 0;
-        while at < tree.len() {
-            tree.extend(app.store.children(&tree[at])?.into_iter().map(|c| c.id));
-            at += 1;
+        let rejected =
+            |e: String| OperationError::invalid(format!("The sandbox change was not saved: {e}"));
+        let context =
+            ocmini_sandbox::config::PathContext::current(std::path::Path::new(&session.directory))
+                .map_err(rejected)?;
+        let policy = settings
+            .apply(&context, &self.overrides)
+            .map_err(rejected)?;
+        launchable(&policy).map_err(|e| rejected(e.message))?;
+        if let Some(policy) = &policy {
+            policy.check_paths().map_err(rejected)?;
         }
-        for id in &tree {
-            if app.store.is_busy(id)? {
-                return Err(OperationError::busy(
-                    "Stop the session before changing its sandbox",
-                ));
-            }
-        }
+        let saved = Arc::new(serde_json::to_value(&settings).map_err(|e| refused(e.to_string()))?);
+        let mut entries = self.entries.lock().unwrap();
+        let mut found = false;
         app.store.mutate_session(&session.id, |current| {
-            if current.sandbox.as_ref() == Some(&settings) {
+            found = true;
+            if current.sandbox.as_ref() == Some(saved.as_ref()) {
                 return Ok(false);
             }
-            current.sandbox = Some(settings.clone());
+            current.sandbox = Some((*saved).clone());
             Ok(true)
         })?;
-        self.end(&session.id);
-        Ok(settings)
+        if !found {
+            return Err(OperationError::not_found("Session not found"));
+        }
+        let tree = tree(&entries, &session.id);
+        let mut moved = Vec::new();
+        for id in &tree {
+            let entry = entries.get_mut(id).expect("tree entry");
+            if entry.settings == saved {
+                continue;
+            }
+            entry.settings = saved.clone();
+            entry.policy = policy.clone();
+            if let Some(runner) = entry.runner.take() {
+                runner.stop("Sandbox settings changed");
+            }
+            // Jobs started without a sandbox must not outlive a new one.
+            crate::tools::cancel_background_jobs(id);
+            moved.push(id.clone());
+        }
+        if let Some(policy) = &policy {
+            for id in moved {
+                if !app.store.is_busy(&id)? {
+                    continue;
+                }
+                let Some(current) = app.store.get_session(&id)? else {
+                    continue;
+                };
+                let runner = Runner::start(&current, policy.clone()).map_err(|e| {
+                    OperationError::sandbox_refused(format!(
+                        "The sandbox settings were saved, but its runner did not restart: {}",
+                        e.message
+                    ))
+                })?;
+                entries.get_mut(&id).expect("tree entry").runner = Some(runner);
+            }
+        }
+        Ok((*saved).clone())
+    }
+    /// Background jobs still running in a root session tree's runners. A
+    /// sandbox change stops them.
+    pub async fn running_jobs(&self, root: &str) -> usize {
+        let ids = {
+            let entries = self.entries.lock().unwrap();
+            tree(&entries, root)
+                .into_iter()
+                .filter(|id| entries[id].runner.is_some())
+                .collect::<Vec<_>>()
+        };
+        let mut count = 0;
+        for id in ids {
+            if let Ok(value) = self
+                .request(
+                    &id,
+                    "running_jobs",
+                    serde_json::json!({}),
+                    CancellationToken::new(),
+                )
+                .await
+            {
+                count += value.as_u64().unwrap_or(0) as usize;
+            }
+        }
+        count
     }
     pub fn start(&self, session: &Session, app: &crate::engine::App) -> Result<(), OperationError> {
         self.start_inner(session, app, true).map(|_| ())
@@ -417,20 +528,7 @@ impl Registry {
             .await
     }
     pub fn stop_jobs(self: &Arc<Self>, id: &str) {
-        let mut ids = vec![id.to_owned()];
-        {
-            let entries = self.entries.lock().unwrap();
-            let mut at = 0;
-            while at < ids.len() {
-                let children: Vec<_> = entries
-                    .iter()
-                    .filter(|(_, e)| e.parent.as_deref() == Some(ids[at].as_str()))
-                    .map(|(id, _)| id.clone())
-                    .collect();
-                ids.extend(children);
-                at += 1;
-            }
-        }
+        let ids = descendants(&self.entries.lock().unwrap(), id);
         for id in ids {
             if self.enabled(&id) {
                 let registry = self.clone();
@@ -449,24 +547,65 @@ impl Registry {
     }
     pub fn end(&self, id: &str) {
         let mut entries = self.entries.lock().unwrap();
-        let mut ids = vec![id.to_owned()];
-        let mut at = 0;
-        while at < ids.len() {
-            let children: Vec<_> = entries
-                .iter()
-                .filter(|(_, e)| e.parent.as_deref() == Some(ids[at].as_str()))
-                .map(|(id, _)| id.clone())
-                .collect();
-            ids.extend(children);
-            at += 1;
-        }
-        for id in ids {
+        for id in descendants(&entries, id) {
             if let Some(entry) = entries.remove(&id) {
                 if let Some(runner) = entry.runner {
-                    runner.fail("Session ended");
+                    runner.stop("Session ended");
                 }
             }
         }
+    }
+}
+/// One description per rule in a saved `rules` list.
+pub fn describe(rules: &Value) -> Vec<String> {
+    rules
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(
+            |rule| match serde_json::from_value::<SessionRule>(rule.clone()) {
+                Ok(rule) => rule.describe(),
+                Err(error) => format!("Unreadable rule: {error}"),
+            },
+        )
+        .collect()
+}
+fn refused(error: impl std::fmt::Display) -> OperationError {
+    OperationError::sandbox_refused(ocmini_sandbox::refusal(error))
+}
+/// Whether this host can run `policy`, as a launch checks it.
+fn launchable(policy: &Option<Policy>) -> Result<(), OperationError> {
+    #[cfg(not(target_os = "linux"))]
+    if policy.is_some() {
+        return Err(refused("sandbox requires Linux"));
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(policy) = policy {
+        ocmini_sandbox::jail::probe(policy).map_err(refused)?;
+    }
+    Ok(())
+}
+/// `id` and every entry below it, parents first.
+fn descendants(entries: &HashMap<String, Entry>, id: &str) -> Vec<String> {
+    let mut ids = vec![id.to_owned()];
+    let mut at = 0;
+    while at < ids.len() {
+        let children: Vec<_> = entries
+            .iter()
+            .filter(|(_, e)| e.parent.as_deref() == Some(ids[at].as_str()))
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.extend(children);
+        at += 1;
+    }
+    ids
+}
+/// The entries of a root's tree in this process; empty when it has not run.
+fn tree(entries: &HashMap<String, Entry>, root: &str) -> Vec<String> {
+    if entries.contains_key(root) {
+        descendants(entries, root)
+    } else {
+        Vec::new()
     }
 }
 impl Drop for Registry {
@@ -649,6 +788,15 @@ impl Runner {
             "sandbox requires Linux",
         )))
     }
+    /// Ends a runner on purpose: it stops its background jobs first, then
+    /// pending requests fail with `message`.
+    fn stop(&self, message: &str) {
+        let child = self.child.lock().unwrap().take();
+        if let Some(child) = child {
+            child.terminate(std::time::Duration::from_secs(1));
+        }
+        self.fail(message);
+    }
     fn fail(&self, message: &str) {
         let mut failure = self.failure.lock().unwrap();
         if failure.is_some() {
@@ -770,7 +918,7 @@ pub fn runner_main() -> Result<(), String> {
                 .and_then(|value| value.as_str().map(str::to_owned))
                 .unwrap_or_else(|| "runner".into());
             effects.dispatch(&directory,&session,&method,args,cancel).await.and_then(ocmini_tools::effects::EffectResult::json).map_err(String::from)
-        }})=>r.map_err(|e|e.to_string()),r=relay_end=>r.map_err(|e|e.to_string()),_=term.recv()=>Ok(())}
+        }})=>r.map_err(|e|e.to_string()),r=relay_end=>r.map_err(|e|e.to_string()),_=term.recv()=>{ocmini_tools::stop_background_jobs();Ok(())}}
     }))
 }
 
@@ -784,6 +932,7 @@ impl Runner {
         )))
     }
     fn fail(&self, _: &str) {}
+    fn stop(&self, _: &str) {}
     async fn request(
         &self,
         _: &str,

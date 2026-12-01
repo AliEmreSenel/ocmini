@@ -18,6 +18,7 @@ mod completion;
 mod input;
 mod markdown;
 mod render;
+mod sandbox;
 use crate::attachments::Attachment;
 use crate::client::{parse_answer, shutdown_signal, TextState};
 #[cfg(test)]
@@ -270,12 +271,19 @@ impl StatusBar {
             .unwrap_or("build")
             .to_owned();
         let model = display_model(selected.model.as_ref(), &app.config.model);
-        let sandbox = session
-            .sandbox
-            .as_ref()
-            .and_then(|s| s["preset"].as_str())
-            .filter(|p| !p.is_empty() && *p != "off")
-            .map(str::to_owned);
+        let sandbox = session.sandbox.as_ref().and_then(|saved| {
+            let preset = saved["preset"]
+                .as_str()
+                .filter(|p| !p.is_empty() && *p != "off")?;
+            let rules = saved["rules"].as_array().map_or(0, |rules| {
+                rules.iter().filter(|rule| rule["enabled"] != false).count()
+            });
+            Some(if rules > 0 {
+                format!("{preset} +{rules}")
+            } else {
+                preset.to_owned()
+            })
+        });
         let tokens = session.tokens.input
             + session.tokens.output
             + session.tokens.reasoning
@@ -1108,6 +1116,8 @@ pub(crate) async fn run_session(
     let engine = Engine::new();
     let (mut app, history) = crate::client::activate(&app, &session, &mut selected)?;
     let mut sandbox_presets = available_sandbox_presets(&app);
+    // A /sandbox change that would stop running work waits for a second Enter.
+    let mut sandbox_confirm: Option<String> = None;
     let mut status_bar = StatusBar::from_state(&app, &session, &selected, false);
 
     let fullscreen = matches!(app.config.as_ref().ui.scroll_mode, ScrollMode::Fullscreen);
@@ -1577,40 +1587,59 @@ pub(crate) async fn run_session(
                                         display.scroll_bottom();
                                     }
                                     LocalAction::Sandbox => {
-                                        draft.clear_text();
-                                        if arguments.is_empty() {
-                                            match crate::sessions::sandbox_choices(&app, &app.config) {
-                                                Ok(info) => {
-                                                    let current = session
-                                                        .sandbox
-                                                        .as_ref()
-                                                        .and_then(|s| s["preset"].as_str())
-                                                        .or_else(|| info["default"].as_str())
-                                                        .unwrap_or("off");
-                                                    let presets: Vec<&str> = info["presets"]
-                                                        .as_array()
-                                                        .into_iter()
-                                                        .flatten()
-                                                        .filter_map(Value::as_str)
-                                                        .collect();
-                                                    let forced = info["forced"].as_str().map(|f| format!(" (forced: {f})")).unwrap_or_default();
-                                                    display.output_literal(
-                                                        &format!("\n{BOLD}Sandbox{RESET}: {current}{forced}\n  Presets: {}\n", presets.join(", ")),
-                                                        width,
-                                                    );
-                                                }
-                                                Err(error) => display.output_literal(&format!("\n{RED}error:{RESET} {error}\n"), width),
+                                        let confirmed = sandbox_confirm.take().as_deref() == Some(draft.text.as_str());
+                                        let state = crate::sessions::sandbox_state(&app, &session).await;
+                                        let parsed = sandbox::parse(&arguments);
+                                        match (parsed, state) {
+                                            (Err(error), _) => {
+                                                draft.clear_text();
+                                                display.output_literal(&format!("\n{YELLOW}{error}{RESET}\n  {DIM}{}{RESET}\n", sandbox::USAGE), width);
                                             }
-                                        } else if app.store.is_busy(&session.id).unwrap_or(false) {
-                                            display.output_literal(&format!("\n{YELLOW}Stop the current turn before switching sandbox.{RESET}\n"), width);
-                                        } else {
-                                            match crate::sessions::select_sandbox(&app, &session, &arguments) {
-                                                Ok(saved) => {
-                                                    session.sandbox = Some(saved);
-                                                    status_bar = StatusBar::from_state(&app, &session, &selected, status_bar.busy);
-                                                    display.output_literal(&format!("\n{DIM}◦ sandbox: {arguments} (applies from next turn){RESET}\n"), width);
+                                            (_, Err(error)) => {
+                                                draft.clear_text();
+                                                display.output_literal(&format!("\n{RED}error:{RESET} {error}\n"), width);
+                                            }
+                                            (Ok(sandbox::Command::Show), Ok(state)) => {
+                                                draft.clear_text();
+                                                display.output_literal(&sandbox::render(&state), width);
+                                            }
+                                            (Ok(command), Ok(state)) => {
+                                                let rules = state["rules"].as_array().cloned().unwrap_or_default();
+                                                let change = sandbox::rules_after(&command, &rules).map(|rules| {
+                                                    let preset = match &command {
+                                                        sandbox::Command::Preset(preset) => Some(preset.as_str()),
+                                                        _ => None,
+                                                    };
+                                                    (preset, rules)
+                                                });
+                                                match change {
+                                                    Err(error) => {
+                                                        draft.clear_text();
+                                                        display.output_literal(&format!("\n{YELLOW}{error}{RESET}\n"), width);
+                                                    }
+                                                    Ok(_) if !confirmed && sandbox::restart_warning(&state).is_some() => {
+                                                        // Keep the command in the draft: Enter again applies it.
+                                                        sandbox_confirm = Some(draft.text.clone());
+                                                        display.output_literal(&sandbox::restart_warning(&state).unwrap_or_default(), width);
+                                                    }
+                                                    Ok((preset, rules)) => {
+                                                        draft.clear_text();
+                                                        match crate::sessions::update_sandbox(&app, &session, preset, rules.map(Value::from)) {
+                                                            Ok(saved) => {
+                                                                if session.parent_id.is_none() {
+                                                                    session.sandbox = Some(saved);
+                                                                }
+                                                                status_bar = StatusBar::from_state(&app, &session, &selected, status_bar.busy);
+                                                                let summary = match crate::sessions::sandbox_state(&app, &session).await {
+                                                                    Ok(state) => sandbox::render(&state),
+                                                                    Err(error) => format!("\n{RED}error:{RESET} {error}\n"),
+                                                                };
+                                                                display.output_literal(&format!("\n{DIM}◦ sandbox updated; tools use it from their next call{RESET}{summary}"), width);
+                                                            }
+                                                            Err(error) => display.output_literal(&format!("\n{RED}error:{RESET} {error}\n"), width),
+                                                        }
+                                                    }
                                                 }
-                                                Err(error) => display.output_literal(&format!("\n{RED}error:{RESET} {error}\n"), width),
                                             }
                                         }
                                         display.scroll_bottom();

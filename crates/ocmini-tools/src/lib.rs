@@ -229,7 +229,7 @@ pub mod skills;
 pub use catalog::*;
 pub use changes::target as canonical_target;
 pub use files::media_type;
-pub use shell::{cancel_background_jobs, stop_background_jobs};
+pub use shell::{cancel_background_jobs, running_jobs, stop_background_jobs};
 pub use skills::list as skill_list_with_paths;
 pub mod effects;
 pub mod question;

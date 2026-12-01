@@ -765,6 +765,26 @@ pub fn stop_background_jobs() {
     stop_matching_jobs(|_| false);
 }
 
+/// Background jobs of `session` that have not exited.
+pub fn running_jobs(session: &str) -> usize {
+    #[cfg(unix)]
+    {
+        BACKGROUND
+            .lock()
+            .map(|jobs| {
+                jobs.iter()
+                    .filter(|job| job.session == session && job.exit.is_none())
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = session;
+        0
+    }
+}
+
 /// Ends the background jobs one session started. Aborting a turn and deleting a
 /// session both own their sessions' work, so their jobs end with it.
 pub fn cancel_background_jobs(session_id: &str) {

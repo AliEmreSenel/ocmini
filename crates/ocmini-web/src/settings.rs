@@ -18,11 +18,12 @@ use std::path::{Path, PathBuf};
 
 /// Settings the form edits. Nested keys use dots; everything else is edited
 /// in the file itself.
-const FIELDS: [&str; 6] = [
+const FIELDS: [&str; 7] = [
     "model",
     "small_model",
     "title_model",
     "sandbox",
+    "sandbox.restart_warning",
     "compaction.auto",
     "compaction.prune",
 ];
@@ -246,6 +247,13 @@ async fn patch_config(
             .as_object_mut()
             .ok_or_else(|| WebError::invalid(format!("{} is not a JSON object", path.display())))?;
         for (key, field) in body.set {
+            // A preset name and other sandbox fields share the object form.
+            if key.starts_with("sandbox.") {
+                if let Some(Value::String(preset)) = object.get("sandbox") {
+                    let preset = preset.clone();
+                    object.insert("sandbox".into(), json!({"preset": preset}));
+                }
+            }
             if key == "sandbox" {
                 if let Some(existing) = object.get_mut("sandbox").and_then(Value::as_object_mut) {
                     if field.is_null() {
@@ -262,6 +270,13 @@ async fn patch_config(
                 }
             }
             set_path(object, &key, field);
+            // Keep the short form once only a preset remains.
+            if let Some(sandbox) = object.get("sandbox").and_then(Value::as_object) {
+                if sandbox.len() == 1 && sandbox.get("preset").is_some_and(Value::is_string) {
+                    let preset = sandbox["preset"].clone();
+                    object.insert("sandbox".into(), preset);
+                }
+            }
         }
         let text = serde_json::to_string_pretty(&value).expect("JSON") + "\n";
         let checked = Config::load_with_override(&directory, &path, &text).and_then(|config| {
@@ -294,47 +309,49 @@ async fn sandbox_choices(
     .await
 }
 
-fn session_state(st: &AppState, sid: &str) -> Result<Value> {
-    let session = st.app.store.get_session(sid)?.ok_or_else(|| {
-        WebError::new(StatusCode::NOT_FOUND, "NotFoundError", "Session not found")
-    })?;
-    let config = Config::load_for(&session.directory).map_err(WebError::invalid)?;
-    let mut value = sessions::sandbox_choices(&st.app, &config)?;
-    // A session without saved settings takes the default on its first turn.
-    value["preset"] = session
-        .sandbox
-        .as_ref()
-        .and_then(|saved| saved.get("preset").cloned())
-        .unwrap_or(Value::Null);
-    value["root"] = json!(session.parent_id.is_none());
-    Ok(value)
+fn load_session(st: &AppState, sid: &str) -> Result<ocmini_core::types::Session> {
+    st.app
+        .store
+        .get_session(sid)?
+        .ok_or_else(|| WebError::new(StatusCode::NOT_FOUND, "NotFoundError", "Session not found"))
 }
 
 async fn session_sandbox(
     State(st): State<AppState>,
     UrlPath(sid): UrlPath<String>,
 ) -> Result<Json<Value>> {
-    blocking(move || session_state(&st, &sid).map(Json)).await
+    let session = blocking({
+        let st = st.clone();
+        move || load_session(&st, &sid)
+    })
+    .await?;
+    Ok(Json(sessions::sandbox_state(&st.app, &session).await?))
 }
 
 #[derive(Deserialize)]
-struct Selection {
-    preset: String,
+#[serde(deny_unknown_fields)]
+struct SandboxChange {
+    preset: Option<String>,
+    rules: Option<Value>,
 }
 
+/// Changes a root session's preset, rules or both. The session's sandbox
+/// restarts with them at once; clients warn first about running jobs.
 async fn select_sandbox(
     State(st): State<AppState>,
     UrlPath(sid): UrlPath<String>,
-    Json(body): Json<Selection>,
+    Json(body): Json<SandboxChange>,
 ) -> Result<Json<Value>> {
-    blocking(move || {
-        let session = st.app.store.get_session(&sid)?.ok_or_else(|| {
-            WebError::new(StatusCode::NOT_FOUND, "NotFoundError", "Session not found")
-        })?;
-        sessions::select_sandbox(&st.app, &session, &body.preset)?;
-        session_state(&st, &sid).map(Json)
+    let session = blocking({
+        let st = st.clone();
+        move || -> Result<_> {
+            let session = load_session(&st, &sid)?;
+            sessions::update_sandbox(&st.app, &session, body.preset.as_deref(), body.rules)?;
+            load_session(&st, &sid)
+        }
     })
-    .await
+    .await?;
+    Ok(Json(sessions::sandbox_state(&st.app, &session).await?))
 }
 
 #[cfg(test)]
