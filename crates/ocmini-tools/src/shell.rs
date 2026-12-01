@@ -430,6 +430,50 @@ fn signal_group(pid: u32, signal: libc::c_int) -> Result<(), std::io::Error> {
     }
 }
 
+/// Whether any process in group `pgid` is still running. A killed descendant
+/// whose new parent never reaps it, such as PID 1 in many containers, stays a
+/// zombie that still answers `kill(-pgid, 0)` but holds no ports or files.
+#[cfg(unix)]
+fn group_running(pgid: u32) -> bool {
+    if let Err(err) = signal_group(pgid, 0) {
+        return err.raw_os_error() != Some(libc::ESRCH);
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        let mut members = 0;
+        for entry in entries.flatten() {
+            if !entry
+                .file_name()
+                .to_string_lossy()
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+            {
+                continue;
+            }
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            // Fields after the command name: state, ppid, pgrp.
+            let Some((_, rest)) = stat.rsplit_once(") ") else {
+                continue;
+            };
+            let mut fields = rest.split(' ');
+            let (state, group) = (fields.next(), fields.nth(1));
+            if group.and_then(|g| g.parse::<u32>().ok()) != Some(pgid) {
+                continue;
+            }
+            if !matches!(state, Some("Z" | "X")) {
+                return true;
+            }
+            members += 1;
+        }
+        // No member found means this /proc does not show the group (another
+        // PID namespace): trust the signal probe instead.
+        return members == 0;
+    }
+    true
+}
+
 pub async fn stop_background(
     session: &str,
     input: &BackgroundStopInput,
@@ -509,10 +553,7 @@ pub async fn stop_background(
             }
         }
 
-        let group_alive = || match signal_group(pid, 0) {
-            Ok(()) => true,
-            Err(err) => err.raw_os_error() != Some(libc::ESRCH),
-        };
+        let group_alive = || group_running(pid);
         let leader_still_running = {
             let jobs = BACKGROUND.lock().unwrap();
             jobs.iter()
@@ -539,7 +580,7 @@ pub async fn stop_background(
             // SIGKILL is delivered asynchronously, so the leader's exit does not
             // mean its descendants are gone. One still holding a port or file
             // would break an immediate restart: report the stop once the whole
-            // group has exited and been reaped, within the same deadline.
+            // group has exited, within the same deadline.
             while group_alive() && tokio::time::Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
