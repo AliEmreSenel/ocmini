@@ -757,12 +757,9 @@ async fn submit(st: &AppState, sid: &str, body: &Value, kind: &str) -> Result<Js
             kind,
             json!({"text":text,"metadata":optional(body,"metadata").cloned().unwrap_or_else(||json!({}))}),
         )?),
+        revert: staged_revert(st, sid)?,
         ..Default::default()
     };
-    let state = st.app.store.v2_state(sid)?;
-    if let Some(boundary) = state["revert"]["messageID"].as_str() {
-        st.app.store.v2_revert(sid, Some(boundary))?;
-    }
     let receiver = st.engine.admit(st.app.clone(), sid.into(), request).await?;
     drop(receiver);
     let message = st
@@ -771,6 +768,13 @@ async fn submit(st: &AppState, sid: &str, body: &Value, kind: &str) -> Result<Js
         .message(sid, &id)?
         .ok_or_else(|| invalid("Prompt receipt missing"))?;
     Ok(data(wire::receipt(sid, &message)?))
+}
+/// The staged revert a new prompt commits. Admission applies it atomically
+/// with storing the prompt, so a rejected prompt keeps the history.
+fn staged_revert(st: &AppState, sid: &str) -> Result<Option<String>> {
+    Ok(st.app.store.v2_state(sid)?["revert"]["messageID"]
+        .as_str()
+        .map(str::to_owned))
 }
 async fn prompt(
     State(st): State<AppState>,
@@ -821,10 +825,7 @@ async fn command(
             v2.payload["text"] = json!(expanded);
         }
     }
-    let state = st.app.store.v2_state(&sid)?;
-    if let Some(boundary) = state["revert"]["messageID"].as_str() {
-        st.app.store.v2_revert(&sid, Some(boundary))?;
-    }
+    request.revert = staged_revert(&st, &sid)?;
     drop(st.engine.admit(st.app.clone(), sid, request).await?);
     Ok(StatusCode::NO_CONTENT)
 }

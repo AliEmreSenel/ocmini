@@ -415,6 +415,11 @@ pub struct PromptRequest {
     pub hook_snapshot: Option<Value>,
     #[serde(skip)]
     pub admission_token: Option<String>,
+    /// A staged v2 revert boundary. Admission deletes the history from it in
+    /// the same transaction that stores this prompt, so a rejected prompt
+    /// leaves the staged revert and its messages untouched.
+    #[serde(skip)]
+    pub revert: Option<String>,
 }
 
 #[derive(Clone, Debug)]

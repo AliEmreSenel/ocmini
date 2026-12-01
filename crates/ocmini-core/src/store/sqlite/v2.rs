@@ -102,17 +102,8 @@ impl SqliteBackend {
     }
     pub fn v2_revert(&self, sid: &str, boundary: Option<&str>) -> Result<(), OperationError> {
         self.transaction(|tx| {
-            self.check_claim(tx,sid)?;
-            if let Some(id)=boundary {
-                let row:i64=tx.query_row("SELECT rowid FROM message WHERE session_id=?1 AND id=?2",params![sid,id],|r|r.get(0)).optional()?.ok_or_else(||OperationError::not_found("Revert message not found"))?;
-                tx.execute("DELETE FROM message WHERE session_id=?1 AND rowid>=?2",params![sid,row])?;
-                tx.execute("DELETE FROM inbox WHERE session_id=?1 AND message_id NOT IN(SELECT id FROM message WHERE session_id=?1)",[sid])?;
-                tx.execute("DELETE FROM hook_turn WHERE session_id=?1 AND message_id NOT IN(SELECT id FROM message WHERE session_id=?1)",[sid])?;
-                tx.execute("DELETE FROM hook_admission WHERE session_id=?1 AND message_id NOT IN(SELECT id FROM message WHERE session_id=?1)",[sid])?;
-                tx.execute("DELETE FROM hook_pending_events WHERE session_id=?1 AND message_id NOT IN(SELECT id FROM message WHERE session_id=?1)",[sid])?;
-            }
-            tx.execute("UPDATE v2_state SET json=json_remove(json,'$.revert') WHERE session_id=?1",[sid])?;
-            Ok(())
+            self.check_claim(tx, sid)?;
+            revert_history(tx, sid, boundary, None)
         })
     }
     pub fn v2_move(&self, sid: &str, directory: &str) -> Result<(), OperationError> {
@@ -293,6 +284,44 @@ impl SqliteBackend {
             .collect()
         })
     }
+}
+
+/// Deletes the history from `boundary` onward, except the `keep` message, and
+/// clears the staged revert. Prompt admission calls this inside its own
+/// transaction, keeping the prompt it has just stored.
+pub(super) fn revert_history(
+    tx: &Connection,
+    sid: &str,
+    boundary: Option<&str>,
+    keep: Option<&str>,
+) -> Result<(), OperationError> {
+    if let Some(id) = boundary {
+        let row: i64 = tx
+            .query_row(
+                "SELECT rowid FROM message WHERE session_id=?1 AND id=?2",
+                params![sid, id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| OperationError::not_found("Revert message not found"))?;
+        tx.execute(
+            "DELETE FROM message WHERE session_id=?1 AND rowid>=?2 AND (?3 IS NULL OR id<>?3)",
+            params![sid, row, keep],
+        )?;
+        for table in [
+            "inbox",
+            "hook_turn",
+            "hook_admission",
+            "hook_pending_events",
+        ] {
+            tx.execute(&format!("DELETE FROM {table} WHERE session_id=?1 AND message_id NOT IN(SELECT id FROM message WHERE session_id=?1)"),[sid])?;
+        }
+    }
+    tx.execute(
+        "UPDATE v2_state SET json=json_remove(json,'$.revert') WHERE session_id=?1",
+        [sid],
+    )?;
+    Ok(())
 }
 
 fn update_state(

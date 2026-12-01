@@ -1000,6 +1000,12 @@ impl SqliteBackend {
                 )
                 ?;
             }
+            // Commit a staged revert only together with the prompt that
+            // replaces the reverted history. The prompt and its queue rows are
+            // already stored, so they survive the cleanup of reverted rows.
+            if let Some(boundary) = request.revert.as_deref() {
+                v2::revert_history(tx, &message.info.session_id, Some(boundary), Some(&message.info.id))?;
+            }
             let now = now_ms();
             tx.execute("UPDATE session SET time_updated=?2,json=json_set(json,'$.time.updated',?2) WHERE id=?1", params![message.info.session_id,now])?;
             Ok(true)
