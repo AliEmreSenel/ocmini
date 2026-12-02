@@ -347,6 +347,8 @@ impl SqliteBackend {
                 ?;
             tx.commit()?;
             claims.insert(sid.to_owned(), token);
+            // Another instance may have moved the session while it owned it.
+            self.scopes.lock().unwrap().remove(sid);
             Ok(())
         })
     }
@@ -472,6 +474,21 @@ impl SqliteBackend {
                 )?;
                 recovered_events.extend(plan.events.iter().cloned());
             }
+            // A v2 execution still marked busy without a live owner ended with
+            // its process (a normal release clears busy with the lease). Settle
+            // it the way the interrupted idle transition would have.
+            let stale: Vec<String> = tx
+                .prepare("SELECT v.session_id FROM v2_state v WHERE coalesce(json_extract(v.json,'$.busy'),0)>coalesce(json_extract(v.json,'$.idle'),0) AND v.session_id IN (SELECT s.id FROM session s LEFT JOIN owner o ON o.session_id=s.id WHERE s.busy=1 AND (o.session_id IS NULL OR o.lease_expires<?1))")?
+                .query_map(params![now], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            for sid in stale {
+                v2::update_state(&tx, &sid, &json!({"outcome":"interrupted","idle":now}))?;
+                let (_, record) = super::shared::transition_message(
+                    &sid,
+                    json!({"type":"idle","outcome":"interrupted"}),
+                );
+                save_message(&tx, &record)?;
+            }
             tx.execute("DELETE FROM inbox WHERE started=1 AND session_id IN (SELECT s.id FROM session s LEFT JOIN owner o ON o.session_id=s.id WHERE o.session_id IS NULL OR o.lease_expires<?2)", params![self.instance, now])?;
             tx.execute("UPDATE session SET busy=0 WHERE busy=1 AND id IN (SELECT s.id FROM session s LEFT JOIN owner o ON o.session_id=s.id WHERE o.session_id IS NULL OR o.lease_expires<?2)", params![self.instance, now])?;
             tx.commit()?;
@@ -591,32 +608,7 @@ impl SqliteBackend {
         id: &str,
         change: impl FnOnce(&mut Session) -> Result<bool, OperationError>,
     ) -> Result<Option<Session>, OperationError> {
-        self.transaction(|tx| {
-            let raw: Option<String> = tx
-                .query_row("SELECT json FROM session WHERE id=?1", params![id], |r| {
-                    r.get(0)
-                })
-                .optional()?;
-            let Some(raw) = raw else {
-                return Ok(None);
-            };
-            let mut session: Session = serde_json::from_str(&raw).map_err(data_error)?;
-            if !change(&mut session)? {
-                return Ok(None);
-            }
-            session.time.updated = Some(now_ms());
-            tx.execute(
-                "UPDATE session SET json=?2,time_updated=?3,parent_id=?4,directory=?5 WHERE id=?1",
-                params![
-                    id,
-                    serde_json::to_string(&session).map_err(data_error)?,
-                    session.time.updated,
-                    session.parent_id,
-                    scope_key(&session.directory)
-                ],
-            )?;
-            Ok(Some(session))
-        })
+        self.transaction(|tx| mutate_session_tx(tx, id, change))
     }
 
     #[cfg(test)]
@@ -633,6 +625,19 @@ impl SqliteBackend {
     }
 
     fn delete_session_inner(
+        &self,
+        id: &str,
+        expected_ids: Option<&[String]>,
+    ) -> Result<bool, OperationError> {
+        let deleted = self.delete_session_tx(id, expected_ids)?;
+        if deleted {
+            // A client may reuse a deleted session ID in another directory.
+            self.scopes.lock().unwrap().clear();
+        }
+        Ok(deleted)
+    }
+
+    fn delete_session_tx(
         &self,
         id: &str,
         expected_ids: Option<&[String]>,
@@ -831,6 +836,7 @@ impl SqliteBackend {
             created: i64,
             ordinal: i64,
             parent_pos: Option<(i64, i64)>,
+            pending: bool,
         }
         fn header(row: &rusqlite::Row<'_>) -> rusqlite::Result<Header> {
             let parent_created: Option<i64> = row.get(6)?;
@@ -843,9 +849,12 @@ impl SqliteBackend {
                 created: row.get(4)?,
                 ordinal: row.get(5)?,
                 parent_pos: parent_created.zip(parent_ordinal),
+                pending: row.get(9)?,
             })
         }
-        const SELECT: &str = "SELECT m.id,json_extract(m.json,'$.role'),json_extract(m.json,'$.parentID'),json_extract(m.json,'$.summary') IS 1 AND json_extract(m.json,'$.time.completed') IS NOT NULL AND json_extract(m.json,'$.error') IS NULL,m.time_created,m.rowid,p.time_created,p.rowid,m.json FROM message m LEFT JOIN message p ON p.id=json_extract(m.json,'$.parentID') AND p.session_id=m.session_id AND json_extract(p.json,'$.role')='user'";
+        // Input that is still waiting in the inbox has not reached the model:
+        // it joins the context at its delivery position, not its admission.
+        const SELECT: &str = "SELECT m.id,json_extract(m.json,'$.role'),json_extract(m.json,'$.parentID'),json_extract(m.json,'$.summary') IS 1 AND json_extract(m.json,'$.time.completed') IS NOT NULL AND json_extract(m.json,'$.error') IS NULL,m.time_created,m.rowid,p.time_created,p.rowid,m.json,EXISTS(SELECT 1 FROM inbox i WHERE i.message_id=m.id AND i.started=0) FROM message m LEFT JOIN message p ON p.id=json_extract(m.json,'$.parentID') AND p.session_id=m.session_id AND json_extract(p.json,'$.role')='user'";
         self.with_read(|c| {
             let tx = c.unchecked_transaction()?;
             let boundary: Option<(i64, i64)> = tx
@@ -856,6 +865,9 @@ impl SqliteBackend {
                 )
                 .optional()?;
             let eligible = |h: &Header| -> bool {
+                if h.pending {
+                    return false;
+                }
                 if h.role == "user" {
                     return boundary.is_none_or(|end| (h.created, h.ordinal) <= end);
                 }
@@ -1014,13 +1026,23 @@ impl SqliteBackend {
 
     pub fn next_prompt(&self, session_id: &str) -> Result<Option<PromptRequest>, OperationError> {
         self.transaction(|tx| {
-            let next: Option<(i64,String)> = tx.query_row("SELECT seq,request FROM inbox WHERE session_id=?1 AND started=0 AND seq <= coalesce((SELECT min(seq) FROM inbox WHERE session_id=?1 AND started=0 AND json_extract(request,'$.v2.kind') IN ('compaction','move')),9223372036854775807) ORDER BY CASE coalesce(json_extract(request,'$.v2.delivery'),'steer') WHEN 'steer' THEN 0 ELSE 1 END,seq LIMIT 1", params![session_id], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
-            let Some((seq, raw)) = next else {
+            // A compaction or move control is a barrier: every input admitted
+            // before it is delivered first, whatever its delivery mode.
+            let next: Option<(i64,String,String)> = tx.query_row("SELECT seq,request,message_id FROM inbox WHERE session_id=?1 AND started=0 AND seq <= coalesce((SELECT min(seq) FROM inbox WHERE session_id=?1 AND started=0 AND json_extract(request,'$.v2.kind') IN ('compaction','move')),9223372036854775807) ORDER BY coalesce(json_extract(request,'$.v2.kind'),'') IN ('compaction','move'),CASE coalesce(json_extract(request,'$.v2.delivery'),'steer') WHEN 'steer' THEN 0 ELSE 1 END,seq LIMIT 1", params![session_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+            let Some((seq, raw, message_id)) = next else {
                 return Ok(None);
             };
             let request = serde_json::from_str(&raw).map_err(data_error)?;
             tx.execute("UPDATE inbox SET started=1 WHERE seq=?1", params![seq])
                 ?;
+            // History follows delivery order. A prompt that waited while other
+            // work was recorded moves after that work, so the provider context,
+            // compaction checkpoints, rewind and fork all see the order in
+            // which the model actually received the inputs.
+            tx.execute(
+                "UPDATE message SET rowid=(SELECT max(rowid)+1 FROM message),time_created=max(coalesce(time_created,0),(SELECT coalesce(max(time_created),0) FROM message WHERE session_id=?2)) WHERE id=?1 AND session_id=?2 AND EXISTS(SELECT 1 FROM message later WHERE later.session_id=?2 AND later.id<>?1 AND (coalesce(later.time_created,0),later.rowid)>(coalesce(message.time_created,0),message.rowid))",
+                params![message_id, session_id],
+            )?;
             tx.execute("INSERT INTO hook_turn(message_id,session_id,state,started) SELECT message_id,session_id,'running',1 FROM inbox WHERE seq=?1 ON CONFLICT(message_id) DO UPDATE SET state='running',started=1",params![seq])?;
             Ok(Some(request))
         })
@@ -1033,6 +1055,8 @@ impl SqliteBackend {
 
     pub fn cancel_pending(&self, sid: &str) -> Result<(), OperationError> {
         self.transaction(|tx| {
+            // Only the lease holder settles a session's pending input.
+            self.check_claim(tx, sid)?;
             tx.execute("UPDATE part SET json=json_set(json,'$.ignored',json('true')) WHERE message_id IN (SELECT message_id FROM inbox WHERE session_id=?1 AND started=0)",params![sid])?;
             tx.execute("DELETE FROM inbox WHERE session_id=?1", params![sid])
                 ?;
@@ -1042,6 +1066,7 @@ impl SqliteBackend {
 
     pub fn pause_pending(&self, sid: &str) -> Result<(), OperationError> {
         self.transaction(|tx| {
+            self.check_claim(tx, sid)?;
             tx.execute(
                 "UPDATE inbox SET request=json_set(request,'$.v2.resume',json('false')) WHERE session_id=?1 AND started=0",
                 params![sid],
@@ -1065,6 +1090,19 @@ impl SqliteBackend {
             c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM inbox WHERE session_id=?1 AND started=0)",
                 params![sid],
+                |r| r.get(0),
+            )
+            .map_err(OperationError::from)
+        })
+    }
+
+    /// Admitted input that has not been delivered to the model yet. It is
+    /// not part of public history until execution takes it.
+    pub fn is_undelivered(&self, id: &str) -> Result<bool, OperationError> {
+        self.with_read(|c| {
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM inbox WHERE message_id=?1 AND started=0)",
+                params![id],
                 |r| r.get(0),
             )
             .map_err(OperationError::from)
@@ -1122,14 +1160,28 @@ impl SqliteBackend {
         &self,
         source: &Session,
         up_to: Option<&str>,
-        prepare: impl FnOnce(Vec<MessageWithParts>) -> PreparedFork,
+        prepare: impl FnOnce(Vec<MessageWithParts>) -> Result<PreparedFork, OperationError>,
     ) -> Result<Session, OperationError> {
         self.transaction(|tx| {
-            let history = read_messages(tx, &source.id, None, up_to)?;
-            let PreparedFork { session: s, messages: copied } = prepare(history);
+            // Undelivered and retracted input is not conversation history.
+            let undelivered: std::collections::HashSet<String> = tx
+                .prepare("SELECT message_id FROM inbox WHERE session_id=?1 AND started=0")?
+                .query_map(params![source.id], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            let history = read_messages(tx, &source.id, None, up_to)?
+                .into_iter()
+                .filter(|m| {
+                    !undelivered.contains(&m.info.id)
+                        && m.info.extra.get("ocminiV2Cancelled") != Some(&Value::Bool(true))
+                })
+                .collect();
+            let PreparedFork { session: s, messages: copied, v2_state } = prepare(history)?;
             tx.execute("INSERT INTO session(id,json,time_created,time_updated,parent_id,directory) VALUES(?1,?2,?3,?4,NULL,?5)", params![s.id,serde_json::to_string(&s).map_err(data_error)?,s.time.created,s.time.updated,scope_key(&s.directory)])?;
             for m in copied {
                 save_message(tx, &m)?;
+            }
+            if let Some(state) = &v2_state {
+                v2::update_state(tx, &s.id, state)?;
             }
             if let Some(raw) = tx
                 .query_row(
@@ -1216,6 +1268,37 @@ fn open_connection(path: &Path) -> Result<Connection, OperationError> {
     let conn = Connection::open(path)?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
     Ok(conn)
+}
+
+fn mutate_session_tx(
+    tx: &Transaction<'_>,
+    id: &str,
+    change: impl FnOnce(&mut Session) -> Result<bool, OperationError>,
+) -> Result<Option<Session>, OperationError> {
+    let raw: Option<String> = tx
+        .query_row("SELECT json FROM session WHERE id=?1", params![id], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let mut session: Session = serde_json::from_str(&raw).map_err(data_error)?;
+    if !change(&mut session)? {
+        return Ok(None);
+    }
+    session.time.updated = Some(now_ms());
+    tx.execute(
+        "UPDATE session SET json=?2,time_updated=?3,parent_id=?4,directory=?5 WHERE id=?1",
+        params![
+            id,
+            serde_json::to_string(&session).map_err(data_error)?,
+            session.time.updated,
+            session.parent_id,
+            scope_key(&session.directory)
+        ],
+    )?;
+    Ok(Some(session))
 }
 
 fn save_message(tx: &Transaction<'_>, m: &MessageWithParts) -> Result<(), OperationError> {

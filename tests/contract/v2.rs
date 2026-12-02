@@ -1591,3 +1591,324 @@ async fn v2_message_pagination_get_context_inbox_skills_command_and_form_events(
             .is_empty()
     );
 }
+
+/// Each provider message rendered as text, in request order.
+fn request_texts(request: &Value) -> Vec<String> {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(Value::to_string)
+        .collect()
+}
+fn position(texts: &[String], needle: &str) -> Option<usize> {
+    texts.iter().position(|text| text.contains(needle))
+}
+
+#[tokio::test]
+async fn v2_steers_overtake_queued_input_without_exposing_or_losing_context() {
+    let (release, gate) = oneshot::channel();
+    let mut stalled = text_script("First answer", "");
+    stalled.gate = Some(gate);
+    let mut provider = Provider::start(vec![
+        stalled,
+        text_script("Steer answer", ""),
+        text_script("Queued answer", ""),
+    ])
+    .await;
+    let server = TestServer::start(&provider, json!({})).await;
+    let sid = session(&server).await;
+    let mut events = server.events_at("/api/event").await;
+    post(
+        &server,
+        &format!("/api/session/{sid}/prompt"),
+        json!({"text":"Start"}),
+    )
+    .await;
+    events.through("session.text.delta").await;
+    post(
+        &server,
+        &format!("/api/session/{sid}/prompt"),
+        json!({"id":"msg_queued","text":"Queued input","delivery":"queue"}),
+    )
+    .await;
+    post(
+        &server,
+        &format!("/api/session/{sid}/prompt"),
+        json!({"id":"msg_steer","text":"Steering input"}),
+    )
+    .await;
+    release.send(()).unwrap();
+    provider.request().await;
+    let steer = request_texts(&provider.request().await);
+    assert!(position(&steer, "Steering input").is_some());
+    assert!(
+        position(&steer, "Queued input").is_none(),
+        "undelivered input must not reach the model early: {steer:?}"
+    );
+    let queued = request_texts(&provider.request().await);
+    let answer = position(&queued, "Steer answer").expect("the steer's exchange stays in context");
+    let input = position(&queued, "Queued input").unwrap();
+    assert!(
+        answer < input,
+        "queued input follows the work it waited for: {queued:?}"
+    );
+    assert_eq!(input, queued.len() - 1);
+    events.through("session.execution.succeeded").await;
+    let history = get(&server, &format!("/api/session/{sid}/message")).await;
+    let ids: Vec<_> = history["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    let steer_at = ids.iter().position(|id| *id == "msg_steer").unwrap();
+    let queued_at = ids.iter().position(|id| *id == "msg_queued").unwrap();
+    assert!(
+        steer_at < queued_at,
+        "history follows delivery order: {ids:?}"
+    );
+}
+
+#[tokio::test]
+async fn v2_compaction_during_a_turn_keeps_the_queued_prompt() {
+    let (release, gate) = oneshot::channel();
+    let mut near_limit = Script::ok(vec![
+        json!({"choices": [{"index": 0, "delta": {"content": "working"}, "finish_reason": null}]}),
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 31000, "completion_tokens": 100}}),
+    ]);
+    near_limit.gate = Some(gate);
+    let mut provider = Provider::start(vec![
+        near_limit,
+        text_script("Summary ", "text"),
+        text_script("Queued ", "answer"),
+    ])
+    .await;
+    let server = TestServer::start(&provider, json!({})).await;
+    let sid = session(&server).await;
+    let mut events = server.events_at("/api/event").await;
+    post(
+        &server,
+        &format!("/api/session/{sid}/prompt"),
+        json!({"text":"Start"}),
+    )
+    .await;
+    events.through("session.text.delta").await;
+    post(
+        &server,
+        &format!("/api/session/{sid}/prompt"),
+        json!({"id":"msg_after","text":"Prompt admitted mid-turn","delivery":"queue"}),
+    )
+    .await;
+    release.send(()).unwrap();
+    provider.request().await;
+    let summary = provider.request().await;
+    assert!(summary["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Summarize the conversation"));
+    let next = request_texts(&provider.request().await);
+    assert!(position(&next, "Continuation summary").is_some());
+    assert_eq!(
+        position(&next, "Prompt admitted mid-turn"),
+        Some(next.len() - 1),
+        "the prompt being executed must reach the model: {next:?}"
+    );
+}
+
+#[tokio::test]
+async fn v2_a_move_waits_for_input_queued_before_it() {
+    let (release, gate) = oneshot::channel();
+    let mut stalled = text_script("First", "");
+    stalled.gate = Some(gate);
+    let mut provider = Provider::start(vec![stalled, text_script("Queued answer", "")]).await;
+    let server = TestServer::start(&provider, json!({})).await;
+    let sid = session(&server).await;
+    let destination = server.root.path().join("destination-dir");
+    std::fs::create_dir(&destination).unwrap();
+    let mut events = server.events_at("/api/event").await;
+    post(
+        &server,
+        &format!("/api/session/{sid}/prompt"),
+        json!({"text":"Start"}),
+    )
+    .await;
+    events.through("session.text.delta").await;
+    post(
+        &server,
+        &format!("/api/session/{sid}/prompt"),
+        json!({"text":"Queued before the move","delivery":"queue"}),
+    )
+    .await;
+    post(
+        &server,
+        &format!("/api/session/{sid}/move"),
+        json!({"directory":destination}),
+    )
+    .await;
+    release.send(()).unwrap();
+    provider.request().await;
+    let queued = provider.request().await;
+    let system = queued["messages"][0].to_string();
+    assert!(
+        !system.contains("destination-dir"),
+        "earlier input runs in the original directory: {system}"
+    );
+    events.through("session.moved").await;
+    let moves = get(
+        &server,
+        &format!("/api/session/{sid}/message?type=location-switched"),
+    )
+    .await;
+    assert_eq!(
+        moves["data"][0]["location"]["directory"],
+        destination.to_string_lossy().as_ref()
+    );
+}
+
+#[tokio::test]
+async fn v2_pending_input_survives_rewind_and_is_not_forked_or_listed() {
+    let provider = Provider::start(vec![text_script("Answer", "")]).await;
+    let server = TestServer::start(&provider, json!({})).await;
+    let sid = session(&server).await;
+    let mut events = server.events_at("/api/event").await;
+    post(
+        &server,
+        &format!("/api/session/{sid}/prompt"),
+        json!({"id":"msg_first","text":"First"}),
+    )
+    .await;
+    events.through("session.execution.succeeded").await;
+    post(
+        &server,
+        &format!("/api/session/{sid}/prompt"),
+        json!({"id":"msg_paused","text":"Paused","resume":false}),
+    )
+    .await;
+    let hidden = server
+        .get(&format!("/api/session/{sid}/message/msg_paused"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hidden.status(), 404);
+    let stage = server
+        .post(
+            &format!("/api/session/{sid}/revert/stage"),
+            &json!({"messageID":"msg_paused","files":false}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stage.status(), 404, "a pending input is not a rewind point");
+    let fork = post(&server, &format!("/api/session/{sid}/fork"), json!({})).await;
+    let child = fork["data"]["id"].as_str().unwrap();
+    let boundary = &fork["data"]["fork"]["boundary"];
+    assert_eq!(boundary["type"], "through");
+    assert!(!boundary["messageID"].as_str().unwrap().is_empty());
+    assert_ne!(boundary["messageID"], "msg_paused");
+    let copied = get(&server, &format!("/api/session/{child}/message"))
+        .await
+        .to_string();
+    assert!(
+        !copied.contains("Paused"),
+        "pending input is not copied: {copied}"
+    );
+    post(
+        &server,
+        &format!("/api/session/{sid}/revert/stage"),
+        json!({"messageID":"msg_first","files":false}),
+    )
+    .await;
+    post(
+        &server,
+        &format!("/api/session/{sid}/revert/commit"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        get(&server, &format!("/api/session/{sid}/inbox")).await["data"][0]["id"],
+        "msg_paused"
+    );
+    // A session whose only input is pending has nothing to fork through.
+    let empty = session(&server).await;
+    post(
+        &server,
+        &format!("/api/session/{empty}/prompt"),
+        json!({"text":"Only pending","resume":false}),
+    )
+    .await;
+    let fork = post(&server, &format!("/api/session/{empty}/fork"), json!({})).await;
+    assert!(fork["data"].get("fork").is_none(), "{fork}");
+}
+
+#[tokio::test]
+async fn v2_controls_default_agents_errors_and_attachments_are_validated() {
+    let provider = Provider::start(vec![]).await;
+    let server = TestServer::start(&provider, json!({"default_agent":"plan"})).await;
+    let created = post(
+        &server,
+        "/api/session",
+        json!({"location":{"directory":server.directory}}),
+    )
+    .await;
+    assert_eq!(created["data"]["agent"], "plan");
+    let sid = created["data"]["id"].as_str().unwrap().to_owned();
+    post(
+        &server,
+        &format!("/api/session/{sid}/prompt"),
+        json!({"id":"msg_user_input","text":"Hold","resume":false}),
+    )
+    .await;
+    let conflict = server
+        .post(
+            &format!("/api/session/{sid}/compact"),
+            &json!({"id":"msg_user_input"}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), 409);
+    let malformed = server
+        .client
+        .post(format!("{}/api/session", server.url))
+        .header("content-type", "application/json")
+        .body("{not json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(malformed.status(), 400);
+    assert_eq!(
+        malformed.json::<Value>().await.unwrap()["_tag"],
+        "InvalidRequestError"
+    );
+    let numeric = server
+        .post("/api/session", &json!({"location":{"directory":42}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(numeric.status(), 400);
+    let remote = server
+        .post(
+            &format!("/api/session/{sid}/prompt"),
+            &json!({"text":"See","resume":false,"files":[{"uri":"https://example.com/a.txt","name":"a.txt"}]}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(remote.status(), 400);
+    let receipt = post(
+        &server,
+        &format!("/api/session/{sid}/prompt"),
+        json!({"text":"Read","resume":false,"files":[{"uri":"data:text/plain,hello%20world","name":"a.txt"}]}),
+    )
+    .await;
+    let data = receipt["data"]["payload"]["files"][0]["data"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{receipt}"));
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .unwrap(),
+        b"hello world"
+    );
+}

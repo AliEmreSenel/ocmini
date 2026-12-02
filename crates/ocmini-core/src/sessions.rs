@@ -607,7 +607,7 @@ async fn fork_inner(
     app: &App,
     source: &Session,
     boundary: Option<&str>,
-    zero_usage: bool,
+    v2: bool,
 ) -> Result<Session, OperationError> {
     let app = app.for_directory(&source.directory)?;
     if app.store.is_busy(&source.id)? {
@@ -657,20 +657,50 @@ async fn fork_inner(
     if app.store.is_busy(&source.id)? {
         return Err(OperationError::busy("Session is busy"));
     }
-    let forked = app.store.try_fork(source, boundary)?;
-    let session = app
-        .store
-        .mutate_session(&forked.id, |session| {
+    // A v2 fork inherits the source's selections and instructions and records
+    // where it was cut, taken from the same snapshot as the copied history.
+    let v2_base = if v2 {
+        let mut state = app.store.v2_state(&source.id)?;
+        if let Some(state) = state.as_object_mut() {
+            for key in ["revert", "outcome", "busy", "idle", "fork"] {
+                state.remove(key);
+            }
+        }
+        Some(state)
+    } else {
+        None
+    };
+    let source_id = source.id.clone();
+    let session = app.store.try_fork_with(
+        source,
+        boundary,
+        |session| {
             session.title = fields.title;
             session.sandbox = fields.sandbox;
             session.extra.extend(fields.extra);
-            if zero_usage {
+            if v2 {
                 session.cost = 0.0;
                 session.tokens = crate::types::Tokens::default();
             }
-            Ok(true)
-        })?
-        .ok_or_else(|| OperationError::not_found("Session not found"))?;
+        },
+        |history| {
+            let Some(mut state) = v2_base else {
+                return Ok(None);
+            };
+            let cut = match boundary {
+                Some(id) => Some(json!({"type":"before","messageID":id})),
+                None => history
+                    .iter()
+                    .rev()
+                    .find(|m| crate::v2::wire::message(m).is_some())
+                    .map(|m| json!({"type":"through","messageID":m.info.id})),
+            };
+            if let Some(cut) = cut {
+                state["fork"] = json!({"sessionID":source_id,"boundary":cut});
+            }
+            Ok(Some(state))
+        },
+    )?;
     start_sandbox(&app, &session)?;
     let created_context =
         json!({"directory":session.directory,"sessionID":session.id,"parentID":session.parent_id});

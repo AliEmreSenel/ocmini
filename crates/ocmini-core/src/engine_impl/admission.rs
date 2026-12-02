@@ -14,7 +14,9 @@ impl EngineApi for Engine {
             let Some(state) = running.get_mut(sid).and_then(SessionSlot::active_mut) else {
                 return Ok(None);
             };
-            if state.cancel.is_cancelled() || app.store.has_waiting(sid)? {
+            // Queued input waits for the whole turn, end gate included; only
+            // a steer pre-empts the gate, as at every other step boundary.
+            if state.cancel.is_cancelled() || app.store.has_steering(sid)? {
                 return Ok(None);
             }
             let token = CancellationToken::new();
@@ -46,7 +48,7 @@ impl EngineApi for Engine {
                 .get(sid)
                 .and_then(SessionSlot::active)
                 .is_some_and(|s| !s.cancel.is_cancelled())
-                && !app.store.has_waiting(sid)?)
+                && !app.store.has_steering(sid)?)
         })
     }
     async fn admit(
@@ -412,7 +414,8 @@ impl EngineApi for Engine {
                 state.waiters.entry(mid).or_default().push(tx);
                 return Ok(rx);
             }
-            let cancel = self.claim(&mut guard, &app, &sid, Some((mid, tx)))?;
+            // The lease was reserved before the prompt was stored.
+            let cancel = Self::install(&mut guard, &app, &sid, Some((mid, tx)));
             drop(guard);
             crate::sessions::set_status(&app, &sid, event::SessionStatus::Busy);
             let engine = self.clone();
@@ -621,6 +624,15 @@ fn normalize_request(
         return Err(OperationError::invalid(format!(
             "Agent '{agent}' is disabled"
         )));
+    }
+    if request
+        .v2
+        .as_ref()
+        .is_some_and(|input| input.kind == "move")
+    {
+        // A move only relocates the session; it never reaches a model.
+        validate_parts(&request.parts, request.part_scope())?;
+        return Ok(agent);
     }
     if request.variant.is_none() && request.model.is_none() {
         request.variant = cfg

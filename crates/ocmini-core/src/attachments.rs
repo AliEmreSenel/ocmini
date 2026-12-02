@@ -57,6 +57,29 @@ pub fn from_file(path: &Path) -> Result<Attachment, String> {
     })
 }
 
+/// An inline `data:` URL in its base64 form, with its media type. Receipts,
+/// history and provider requests then carry the same bytes.
+pub fn base64_data_url(url: &str) -> Result<(String, String), String> {
+    let (header, data) = url
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(','))
+        .ok_or("Malformed attachment data URL")?;
+    let mime = header.split(';').next().unwrap_or_default().trim();
+    let mime = if mime.is_empty() {
+        "application/octet-stream"
+    } else {
+        mime
+    };
+    if header.ends_with(";base64") {
+        base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|e| format!("Invalid attachment base64: {e}"))?;
+        return Ok((mime.to_owned(), url.to_owned()));
+    }
+    let bytes = crate::http::percent_bytes(data)?;
+    Ok((mime.to_owned(), data_url(mime, &bytes)?))
+}
+
 /// Local snapshots and clipboard media use the same inline encoding and byte limit.
 pub fn data_url(mime: &str, bytes: &[u8]) -> Result<String, String> {
     if bytes.len() as u64 > MAX_BYTES {

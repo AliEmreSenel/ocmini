@@ -75,6 +75,9 @@ impl SessionSlot {
 
 struct Running {
     preserve_pending: bool,
+    /// Another instance took over the session's lease. Its inbox and hook
+    /// state belong to the new owner, so cleanup must not touch them.
+    lease_lost: bool,
     app: App,
     cancel: CancellationToken,
     done: CancellationToken,
@@ -249,11 +252,22 @@ impl Engine {
         waiter: Option<(String, oneshot::Sender<TurnResult>)>,
     ) -> Result<CancellationToken, OperationError> {
         app.store.claim(sid)?;
+        Ok(Self::install(running, app, sid, waiter))
+    }
+
+    /// Registers local execution for a session whose lease is already held.
+    fn install(
+        running: &mut HashMap<String, SessionSlot>,
+        app: &App,
+        sid: &str,
+        waiter: Option<(String, oneshot::Sender<TurnResult>)>,
+    ) -> CancellationToken {
         let cancel = CancellationToken::new();
         running.insert(
             sid.into(),
             SessionSlot::Active(Running {
                 preserve_pending: false,
+                lease_lost: false,
                 end_gate: None,
                 done: CancellationToken::new(),
                 app: app.clone(),
@@ -264,7 +278,7 @@ impl Engine {
                     .collect(),
             }),
         );
-        Ok(cancel)
+        cancel
     }
 
     async fn drain(&self, app: App, sid: String, cancel: CancellationToken) {
@@ -276,11 +290,19 @@ impl Engine {
         // Keep the ownership lease fresh while this instance owns the session,
         // so a sibling instance's restart recovery ignores its live work.
         let heartbeat = {
-            let (app, sid, cancel) = (app.clone(), sid.clone(), cancel.clone());
+            let (engine, app, sid, cancel) =
+                (self.clone(), app.clone(), sid.clone(), cancel.clone());
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(20)).await;
                     if !matches!(app.store.heartbeat(&sid), Ok(true)) {
+                        if let Some(state) = engine
+                            .lock_running()
+                            .get_mut(&sid)
+                            .and_then(SessionSlot::active_mut)
+                        {
+                            state.lease_lost = true;
+                        }
                         cancel.cancel();
                         app.perms.reject_all(&sid);
                         app.questions.reject_all(&sid);
@@ -289,8 +311,15 @@ impl Engine {
                 }
             })
         };
+        // The lease renewal ends with this task, even if it unwinds.
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let _heartbeat = AbortOnDrop(heartbeat);
         self.drain_inner(&app, &sid, &cancel).await;
-        heartbeat.abort();
     }
 
     async fn drain_inner(&self, app: &App, sid: &str, cancel: &CancellationToken) {
@@ -298,12 +327,12 @@ impl Engine {
         let app = app.clone();
         let cancel = cancel.clone();
         loop {
-            let preserve_pending = self
+            let (preserve_pending, lease_lost) = self
                 .lock_running()
                 .get(&sid)
                 .and_then(SessionSlot::active)
-                .is_some_and(|s| s.preserve_pending);
-            if cancel.is_cancelled() && !preserve_pending {
+                .map_or((false, false), |s| (s.preserve_pending, s.lease_lost));
+            if cancel.is_cancelled() && !preserve_pending && !lease_lost {
                 // Local admissions are fenced by Running.cancel under the
                 // running lock; the owner lease fences sibling instances.
                 // Keep both fences until every queued finalizer has settled.
@@ -344,11 +373,11 @@ impl Engine {
             let step: Result<Box<PromptRequest>, Box<FinishStep>> = crate::blocking::run(|| {
                 let mut running = self.lock_running();
                 if cancel.is_cancelled() {
-                    let emit = if running
-                        .get(&sid)
-                        .and_then(SessionSlot::active)
-                        .is_some_and(|s| s.preserve_pending)
-                    {
+                    let state = running.get(&sid).and_then(SessionSlot::active);
+                    let emit = if state.is_some_and(|s| s.lease_lost) {
+                        // The successor owns the pending input now.
+                        None
+                    } else if state.is_some_and(|s| s.preserve_pending) {
                         app.store.pause_pending(&sid).err()
                     } else {
                         app.store.cancel_pending(&sid).err()
@@ -416,20 +445,29 @@ impl Engine {
                 Err(error.into())
             } else {
                 let engine: Arc<dyn EngineApi> = Arc::new(self.clone());
-                run_turn(
+                // A defect in one turn must not strand the session: settle it
+                // as a failure so the normal cleanup below still runs.
+                futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(run_turn(
                     scoped.clone(),
                     engine,
                     &sid,
                     request.clone(),
                     cancel.clone(),
-                )
+                )))
                 .await
+                .unwrap_or_else(|_| {
+                    Err("ocmini internal error: the turn stopped unexpectedly".into())
+                })
             };
             let value = result;
             if let Err(error) = &value {
                 emit_error(&app, &sid, error, cancel.is_cancelled());
             }
-            if request.command.as_deref() == Some("__ocmini_compact") {
+            let is_move = request
+                .v2
+                .as_ref()
+                .is_some_and(|input| input.kind == "move");
+            if request.command.as_deref() == Some("__ocmini_compact") && !is_move {
                 if let Err(error) = &value {
                     scoped.hooks.emit(
                         event::Compaction::Failed {

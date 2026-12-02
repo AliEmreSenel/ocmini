@@ -470,7 +470,8 @@ pub(super) async fn run_turn(
                     )
                     .await?;
             }
-            app.store.v2_move(sid, &directory)?;
+            app.store
+                .v2_relocate(sid, &directory, &session.project_id)?;
             app.v2.emit(sid,"session.moved",json!({"sessionID":sid,"location":{"directory":directory},"projectID":session.project_id}),true);
             return app
                 .store

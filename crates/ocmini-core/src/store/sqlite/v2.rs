@@ -106,13 +106,24 @@ impl SqliteBackend {
             revert_history(tx, sid, boundary, None)
         })
     }
-    pub fn v2_move(&self, sid: &str, directory: &str) -> Result<(), OperationError> {
-        self.mutate_session(sid, |session| {
-            session.directory = directory.into();
-            session.path = directory.into();
-            Ok(true)
-        })?
-        .ok_or_else(|| OperationError::not_found("Session not found"))?;
+    /// Relocates the session and records the transition in its history in
+    /// one commit.
+    pub fn v2_move(
+        &self,
+        sid: &str,
+        directory: &str,
+        record: &MessageWithParts,
+    ) -> Result<(), OperationError> {
+        self.transaction(|tx| {
+            self.check_claim(tx, sid)?;
+            super::mutate_session_tx(tx, sid, |session| {
+                session.directory = directory.into();
+                session.path = directory.into();
+                Ok(true)
+            })?
+            .ok_or_else(|| OperationError::not_found("Session not found"))?;
+            save_message(tx, record)
+        })?;
         self.scopes.lock().unwrap().remove(sid);
         Ok(())
     }
@@ -304,8 +315,10 @@ pub(super) fn revert_history(
             )
             .optional()?
             .ok_or_else(|| OperationError::not_found("Revert message not found"))?;
+        // Pending input is not history yet: it survives the rewind and is
+        // delivered after it, at its own delivery position.
         tx.execute(
-            "DELETE FROM message WHERE session_id=?1 AND rowid>=?2 AND (?3 IS NULL OR id<>?3)",
+            "DELETE FROM message WHERE session_id=?1 AND rowid>=?2 AND (?3 IS NULL OR id<>?3) AND id NOT IN (SELECT message_id FROM inbox WHERE session_id=?1 AND started=0)",
             params![sid, row, keep],
         )?;
         for table in [
@@ -324,7 +337,7 @@ pub(super) fn revert_history(
     Ok(())
 }
 
-fn update_state(
+pub(super) fn update_state(
     tx: &rusqlite::Transaction<'_>,
     sid: &str,
     patch: &Value,

@@ -8,6 +8,8 @@ use std::collections::HashMap;
 pub struct PreparedFork {
     pub session: Session,
     pub messages: Vec<MessageWithParts>,
+    /// The fork's initial v2 state, committed with its history.
+    pub v2_state: Option<Value>,
 }
 pub(super) fn prepare_fork(source: &Session, history: Vec<MessageWithParts>) -> PreparedFork {
     let mut s = source.clone();
@@ -68,6 +70,7 @@ pub(super) fn prepare_fork(source: &Session, history: Vec<MessageWithParts>) -> 
     PreparedFork {
         session: s,
         messages: copied,
+        v2_state: None,
     }
 }
 

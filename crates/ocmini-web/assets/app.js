@@ -814,6 +814,9 @@
       case "agent-switched":
         node = h("div", { class: "notice", text: "Agent: " + m.agent });
         break;
+      case "location-switched":
+        node = h("div", { class: "notice", text: "Moved to " + ((m.location && m.location.directory) || "") });
+        break;
       case "notice":
         node = h("div", { class: "notice" + (m.error ? " error" : ""), text: m.text });
         break;
@@ -1498,7 +1501,7 @@
       case "session.unarchived":
         if (type === "session.deleted" && sid === state.sid) clearSession();
         return reloadSessions();
-      case "session.location.changed":
+      case "session.moved":
         if (sid === state.sid) openSession(sid);
         return reloadSessions();
       case "session.renamed": {
