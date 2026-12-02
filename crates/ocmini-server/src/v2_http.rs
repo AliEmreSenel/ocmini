@@ -1432,6 +1432,28 @@ async fn form_reply(
         .collect::<Result<Vec<Vec<String>>>>()?;
     q.validate_answers(&answers)
         .map_err(OperationError::invalid)?;
+    // Hold each answer to the field the form advertised: every field is
+    // required, and a field without custom input accepts only its options.
+    for (question, values) in q.questions.iter().zip(&answers) {
+        if values.iter().all(|value| value.trim().is_empty()) {
+            return Err(invalid("Every form field requires an answer"));
+        }
+        let options: Vec<&str> = question["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|option| option["label"].as_str())
+            .collect();
+        let custom = question["multiple"] != true && question["custom"].as_bool().unwrap_or(true);
+        if !custom
+            && !options.is_empty()
+            && values
+                .iter()
+                .any(|value| !options.contains(&value.as_str()))
+        {
+            return Err(invalid("Answer is not one of the field's options"));
+        }
+    }
     if !st.app.questions.reply(&q.id, answers) {
         return Err(Error {
             status: StatusCode::CONFLICT,

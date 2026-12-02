@@ -104,6 +104,14 @@ pub async fn prepare<A: Host>(
     ctx: &ToolCtx<A>,
     mut args: Value,
 ) -> Result<(Value, Plan), OperationError> {
+    // Hooks keep their documented field names whichever alias the model used.
+    if let Some(fields) = args.as_object_mut() {
+        for (alias, canonical) in [("agent", "subagent_type"), ("sessionID", "task_id")] {
+            if let Some(value) = fields.remove(alias) {
+                fields.entry(canonical).or_insert(value);
+            }
+        }
+    }
     let input: Input = decode(&args)?;
     let initial_variant = input
         .model
@@ -214,11 +222,14 @@ pub async fn run<A: Host>(ctx: &ToolCtx<A>, plan: &Plan) -> Result<ToolOutput, O
     ctx.update_metadata(
         json!({"sessionId":child.id,"model":plan.model,"agent":input.subagent_type}),
     )?;
+    // Only the work this call started is stopped when the call is abandoned.
+    // An existing child may hold earlier jobs or queued input that a rejected
+    // follow-up must leave alone; a new child has nothing else to lose.
     let mut guard = Guard {
         app: ctx.app.clone(),
         engine: ctx.engine.clone(),
         id: child.id.clone(),
-        armed: true,
+        armed: input.task_id.is_none(),
     };
     let request = TaskRequest {
         model: plan.model.clone(),
@@ -227,6 +238,7 @@ pub async fn run<A: Host>(ctx: &ToolCtx<A>, plan: &Plan) -> Result<ToolOutput, O
         variant: plan.variant.clone(),
     };
     let done = tokio::select! {r=ctx.app.admit(&ctx.engine,&child.id,request)=>r?,_=ctx.cancel.cancelled()=>return Err(failure("Subagent cancelled"))};
+    guard.armed = true;
     let mut context = hook_context(ctx, "task");
     context["childSessionID"] = json!(child.id);
     ctx.app.emit("task.started",&context,json!({"parentSessionID":ctx.session_id,"childSessionID":child.id,"agent":input.subagent_type,"model":plan.model}));
@@ -255,7 +267,11 @@ pub async fn run<A: Host>(ctx: &ToolCtx<A>, plan: &Plan) -> Result<ToolOutput, O
         });
         return Ok(ToolOutput{output:format!("Task session: {}\n\nThe task is working in the background. You will be notified automatically when it finishes.\nDO NOT sleep, poll for progress, ask the task for status, or duplicate this task's work — avoid working with the same files or topics it is using.\nWork on non-overlapping tasks, or briefly tell the user what you launched and end your response.",child.id),title:input.description.clone(),metadata:json!({"sessionId":child.id,"model":plan.model,"agent":input.subagent_type,"background":true})});
     }
-    let result = tokio::select! {r=done=>r.map_err(|_|failure("Subagent ended without a result")).and_then(|r|r),_=ctx.cancel.cancelled()=>Err(failure("Subagent cancelled"))};
+    let result = tokio::select! {r=done=>{
+        // The child's turn has settled; nothing of this call is left to stop.
+        guard.armed = false;
+        r.map_err(|_|failure("Subagent ended without a result")).and_then(|r|r)
+    },_=ctx.cancel.cancelled()=>Err(failure("Subagent cancelled"))};
     let status = if result.is_ok() {
         "completed"
     } else if ctx.cancel.is_cancelled() {
@@ -265,7 +281,6 @@ pub async fn run<A: Host>(ctx: &ToolCtx<A>, plan: &Plan) -> Result<ToolOutput, O
     };
     ctx.app.emit("task.ended",&context,json!({"parentSessionID":ctx.session_id,"childSessionID":child.id,"status":status,"messageID":result.as_ref().ok().map(|r:&TaskResult|&r.message_id)}));
     let result = result?;
-    guard.armed = false;
     Ok(ToolOutput {
         output: format!("Task session: {}\n\n{}", child.id, result.text),
         title: input.description.clone(),

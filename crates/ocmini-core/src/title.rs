@@ -74,8 +74,14 @@ pub fn launch(app: App, sid: String, parts: &[Value], session_model: &ModelRef) 
     if prompt.trim().is_empty() {
         return; // An image-only prompt has nothing to name the session after.
     }
+    // A second early prompt must not pay for another title request; the
+    // claim ends with the task, whether or not it produced a title.
+    let Some(claim) = TitleClaim::take(&sid) else {
+        return;
+    };
     let parts = parts.to_vec();
     tokio::spawn(async move {
+        let _claim = claim;
         app.hooks.emit(
             event::Session::Title {
                 session_id: &sid,
@@ -112,6 +118,28 @@ pub fn launch(app: App, sid: String, parts: &[Value], session_model: &ModelRef) 
             &sid,
         );
     });
+}
+
+/// One model-written title in flight per session in this process.
+struct TitleClaim(String);
+impl TitleClaim {
+    fn active() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+        static ACTIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+            std::sync::OnceLock::new();
+        ACTIVE.get_or_init(Default::default)
+    }
+    fn take(sid: &str) -> Option<Self> {
+        Self::active()
+            .lock()
+            .unwrap()
+            .insert(sid.to_owned())
+            .then(|| Self(sid.to_owned()))
+    }
+}
+impl Drop for TitleClaim {
+    fn drop(&mut self) {
+        Self::active().lock().unwrap().remove(&self.0);
+    }
 }
 
 fn apply(app: &App, result: Result<Option<Session>, crate::types::OperationError>, sid: &str) {

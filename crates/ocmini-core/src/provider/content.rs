@@ -2,6 +2,12 @@
 use super::Protocol;
 use serde_json::{json, Value};
 
+/// Text that stands in for tool audio a provider cannot accept.
+pub fn audio_placeholder(mime: &str) -> Value {
+    let mime = if mime.is_empty() { "audio" } else { mime };
+    json!({"type":"text","text":format!("[Audio result ({mime}) omitted: the configured model cannot accept this audio input]")})
+}
+
 pub fn blocks(value: &Value, protocol: Protocol, assistant: bool) -> Result<Vec<Value>, String> {
     let anthropic = protocol == Protocol::Anthropic;
     let text_type = if anthropic {
@@ -87,6 +93,11 @@ pub fn blocks(value: &Value, protocol: Protocol, assistant: bool) -> Result<Vec<
                 blocks.push(block);
             }
             "image" | "document" if anthropic => blocks.push(part.clone()),
+            "input_audio" => {
+                let format = part["input_audio"]["format"].as_str().unwrap_or_default();
+                let text = audio_placeholder(&format!("audio/{format}"))["text"].clone();
+                blocks.push(json!({"type":text_type,"text":text}));
+            }
             other => {
                 return Err(format!(
                     "{protocol:?} does not support message part type {other}"

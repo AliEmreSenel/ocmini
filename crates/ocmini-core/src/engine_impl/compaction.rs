@@ -38,14 +38,22 @@ impl CompactionPolicy {
         let provider = cfg.provider(&model.provider_id);
         let configured = provider.and_then(|provider| provider.models.get(&model.model_id));
         let limit = configured.and_then(|model| model.limit.as_ref());
+        let context = limit.and_then(|limit| limit["context"].as_u64());
+        // Without a declared output limit, reserve at most a quarter of a
+        // known window: a fixed 32k reserve leaves nothing of a small window
+        // and would compact after every step.
         let output = limit
             .and_then(|limit| limit["output"].as_u64())
             .filter(|output| *output > 0)
-            .unwrap_or(32_000)
+            .unwrap_or_else(|| {
+                context
+                    .filter(|context| *context > 0)
+                    .map_or(32_000, |context| (context / 4).max(1))
+            })
             .min(32_000);
         Self {
             settings: cfg.compaction.clone(),
-            context: limit.and_then(|limit| limit["context"].as_u64()),
+            context,
             input: limit.and_then(|limit| limit["input"].as_u64()),
             output,
         }
@@ -419,4 +427,30 @@ pub(super) async fn summarize_history(
         fail_message(app, &mut info, error, cancel.is_cancelled())?;
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_windows_without_an_output_limit_keep_usable_headroom() {
+        let policy = |limit: Value| {
+            let cfg: Config = serde_json::from_value(
+                json!({"provider":{"local":{"models":{"small":{"limit":limit}}}}}),
+            )
+            .unwrap();
+            CompactionPolicy::for_model(
+                &cfg,
+                &ModelRef {
+                    provider_id: "local".into(),
+                    model_id: "small".into(),
+                },
+            )
+            .usable()
+        };
+        assert_eq!(policy(json!({"context":8192})), Some(6144));
+        assert_eq!(policy(json!({"context":200_000})), Some(168_000));
+        assert_eq!(policy(json!({"context":8192,"output":8192})), None);
+    }
 }

@@ -96,7 +96,16 @@ async fn system_prompt_base(
             if local_only {
                 continue;
             }
-            let response = provider::client()
+            // Instruction URLs carry no credentials and may redirect to a
+            // content host, unlike provider requests.
+            static PUBLIC: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+            let response = PUBLIC
+                .get_or_init(|| {
+                    reqwest::Client::builder()
+                        .connect_timeout(std::time::Duration::from_secs(15))
+                        .build()
+                        .expect("instruction HTTP client")
+                })
                 .get(instruction)
                 .timeout(std::time::Duration::from_secs(15))
                 .send()

@@ -109,33 +109,39 @@ impl CompactionCfg {
         self.auto.unwrap_or(true)
     }
 
+    /// Tokens a request may use before proactive compaction. `None` when the
+    /// window is unknown or the reserve leaves no room, so compaction waits for
+    /// overflow recovery instead of running after every step.
     pub fn usable(&self, context: Option<u64>, input: Option<u64>, output: u64) -> Option<u64> {
-        context.filter(|context| *context > 0).map(|context| {
-            let window = input.filter(|i| *i > 0).map_or(context, |i| i.min(context));
-            if let Some(buffer) = &self.buffer {
-                let reserve = buffer.0.as_u64().unwrap_or_else(|| {
-                    (window as f64
-                        * buffer
-                            .0
-                            .as_str()
-                            .and_then(|s| s.strip_suffix('%'))
-                            .and_then(|s| s.parse::<f64>().ok())
-                            .unwrap_or(0.0)
-                        / 100.0)
-                        .round() as u64
-                });
-                if reserve < window {
-                    return window - reserve;
+        context
+            .filter(|context| *context > 0)
+            .map(|context| {
+                let window = input.filter(|i| *i > 0).map_or(context, |i| i.min(context));
+                if let Some(buffer) = &self.buffer {
+                    let reserve = buffer.0.as_u64().unwrap_or_else(|| {
+                        (window as f64
+                            * buffer
+                                .0
+                                .as_str()
+                                .and_then(|s| s.strip_suffix('%'))
+                                .and_then(|s| s.parse::<f64>().ok())
+                                .unwrap_or(0.0)
+                            / 100.0)
+                            .round() as u64
+                    });
+                    if reserve < window {
+                        return window - reserve;
+                    }
                 }
-            }
-            if let Some(input) = input.filter(|input| *input > 0) {
-                input
-                    .min(context)
-                    .saturating_sub(self.reserved.unwrap_or(output.min(20_000)))
-            } else {
-                context.saturating_sub(output)
-            }
-        })
+                if let Some(input) = input.filter(|input| *input > 0) {
+                    input
+                        .min(context)
+                        .saturating_sub(self.reserved.unwrap_or(output.min(20_000)))
+                } else {
+                    context.saturating_sub(output)
+                }
+            })
+            .filter(|usable| *usable > 0)
     }
 
     pub fn recent_bytes(&self, usable: Option<u64>) -> usize {
@@ -975,6 +981,7 @@ mod tests {
         assert_eq!(defaults.compaction.recent_bytes(Some(128_000)), 60_000);
         assert_eq!(defaults.compaction.recent_bytes(Some(4_000)), 8_000);
         assert_eq!(defaults.compaction.usable(Some(0), None, 2_000), None);
+        assert_eq!(defaults.compaction.usable(Some(8_192), None, 32_000), None);
         for config in [
             json!({"subagent_depth":-1}),
             json!({"compaction":{"reserved":-1}}),

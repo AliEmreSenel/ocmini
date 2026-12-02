@@ -505,6 +505,18 @@ async fn v2_subagent_tools_publish_child_linkage_and_native_question_forms() {
             .is_some_and(|id| id != sid)));
     let form = &observed.last().unwrap()["data"]["form"];
     assert!(form["id"].as_str().unwrap().starts_with("frm_"));
+    let empty = server
+        .post(
+            &format!(
+                "/api/session/{sid}/form/{}/reply",
+                form["id"].as_str().unwrap()
+            ),
+            &json!({"answer":{"0":[]}}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty.status(), 400, "a required field needs an answer");
     post(
         &server,
         &format!(
@@ -1911,4 +1923,41 @@ async fn v2_controls_default_agents_errors_and_attachments_are_validated() {
             .unwrap(),
         b"hello world"
     );
+}
+
+#[tokio::test]
+async fn v2_agent_alias_keeps_the_task_hook_contract() {
+    let mut provider = Provider::start(vec![
+        tool_script(
+            "subagent",
+            json!({"description":"Child","prompt":"Answer","agent":"general"}),
+            "call_alias",
+        ),
+        text_script("Child result", ""),
+        text_script("Parent result", ""),
+    ])
+    .await;
+    let hook = r#"import json,sys
+r=json.load(sys.stdin);assert r['input']['subagent_type']=='general';print(json.dumps({'set':{'subagent_type':'explore'}}))"#;
+    let server = TestServer::start(
+        &provider,
+        json!({"ocmini":{"hooks":{"version":1,"admissionChainTimeoutMs":5000,"handlers":[
+            {"id":"task-spawn","on":"task.spawn.before","command":[PYTHON,"-S","-c",hook]}
+        ]}}}),
+    )
+    .await;
+    let sid = session(&server).await;
+    let mut events = server.events_at("/api/event").await;
+    post(
+        &server,
+        &format!("/api/session/{sid}/prompt"),
+        json!({"text":"Delegate"}),
+    )
+    .await;
+    events.through("session.execution.succeeded").await;
+    provider.request().await;
+    let child = provider.request().await;
+    assert!(child.to_string().contains("Answer"), "{child}");
+    let parent = provider.request().await;
+    assert!(parent.to_string().contains("Child result"), "{parent}");
 }
