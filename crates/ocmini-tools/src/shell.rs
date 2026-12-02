@@ -285,7 +285,27 @@ struct BackgroundJob {
     // None is running; Some(None) is an observed termination without an exit code.
     exit: Option<Option<i32>>,
     exited_at: Option<std::time::Instant>,
+    /// The process group was seen empty after the leader exited. Its number
+    /// can then be reused by an unrelated group, so it is never probed or
+    /// signalled again.
+    group_gone: bool,
     done: std::sync::Arc<tokio::sync::Notify>,
+}
+
+#[cfg(unix)]
+impl BackgroundJob {
+    /// Whether any process of the job remains: a worker can outlive the
+    /// shell that started it.
+    fn alive(&mut self) -> bool {
+        if self.exit.is_none() {
+            return true;
+        }
+        if self.group_gone {
+            return false;
+        }
+        self.group_gone = !group_running(self.pid);
+        !self.group_gone
+    }
 }
 
 #[cfg(unix)]
@@ -489,7 +509,7 @@ pub async fn stop_background(
             let mut jobs = BACKGROUND.lock().map_err(|e| failure(e.to_string()))?;
             prune_exited(&mut jobs, now, EXITED_JOB_TTL);
             let job = jobs
-                .iter()
+                .iter_mut()
                 .rev()
                 .find(|job| job.session == session && job.pid == input.pid)
                 .ok_or_else(|| {
@@ -500,7 +520,7 @@ pub async fn stop_background(
                 })?;
             // A worker the shell started can outlive the shell itself: the
             // job is over only when its whole process group is.
-            let already_exited = job.exit.is_some() && !group_running(job.pid);
+            let already_exited = !job.alive();
             if !already_exited {
                 // Send SIGTERM to the entire process group while holding the lock
                 // so the reaper cannot race to mark the leader exited first.
@@ -752,8 +772,8 @@ use crate::process_group::kill_group;
 #[cfg(unix)]
 fn stop_matching_jobs(keep: impl Fn(&BackgroundJob) -> bool) {
     let mut jobs = lock_background();
-    for job in jobs.iter() {
-        if !keep(job) && (job.exit.is_none() || group_running(job.pid)) {
+    for job in jobs.iter_mut() {
+        if !keep(job) && job.alive() {
             kill_group(job.pid);
         }
     }
@@ -773,11 +793,11 @@ pub fn running_jobs(session: &str) -> usize {
     {
         BACKGROUND
             .lock()
-            .map(|jobs| {
-                jobs.iter()
-                    .filter(|job| {
-                        job.session == session && (job.exit.is_none() || group_running(job.pid))
-                    })
+            .map(|mut jobs| {
+                jobs.iter_mut()
+                    .filter(|job| job.session == session)
+                    .map(BackgroundJob::alive)
+                    .filter(|alive| *alive)
                     .count()
             })
             .unwrap_or(0)
@@ -931,6 +951,7 @@ pub async fn shell_background_with_description(
             identity,
             exit: None,
             exited_at: None,
+            group_gone: false,
             done: done.clone(),
         });
     }
@@ -994,6 +1015,7 @@ pub async fn shell_background_with_description(
                             job.log = None;
                             job.exit = Some(status.code());
                             job.exited_at = Some(std::time::Instant::now());
+                            job.group_gone = !group_running(job.pid);
                         }
                         true
                     }
@@ -1006,6 +1028,7 @@ pub async fn shell_background_with_description(
                     job.log = None;
                     job.exit = Some(code);
                     job.exited_at = Some(std::time::Instant::now());
+                    job.group_gone = !group_running(job.pid);
                 }
             }
             done.notify_waiters();
@@ -1526,6 +1549,7 @@ mod tests {
                 identity,
                 exit: None,
                 exited_at: None,
+                group_gone: false,
                 done: std::sync::Arc::new(tokio::sync::Notify::new()),
             },
             BackgroundJob {
@@ -1541,6 +1565,7 @@ mod tests {
                 identity,
                 exit: Some(Some(0)),
                 exited_at: Some(now),
+                group_gone: false,
                 done: std::sync::Arc::new(tokio::sync::Notify::new()),
             },
             BackgroundJob {
@@ -1556,6 +1581,7 @@ mod tests {
                 identity,
                 exit: Some(Some(0)),
                 exited_at: Some(now - Duration::from_secs(120)),
+                group_gone: false,
                 done: std::sync::Arc::new(tokio::sync::Notify::new()),
             },
         ];

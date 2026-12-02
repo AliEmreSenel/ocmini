@@ -156,7 +156,6 @@ fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
 }
 
 /// Status codes that are safe to re-request: the request never completed.
-
 pub fn status_retryable(status: reqwest::StatusCode) -> bool {
     matches!(
         status.as_u16(),
@@ -1099,6 +1098,25 @@ pub(super) fn test_settings(options: Value) -> Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credentialed_redirects_stay_on_the_configured_origin() {
+        let url = |u: &str| reqwest::Url::parse(u).unwrap();
+        let base = url("https://api.example.com/v1/messages");
+        assert!(same_origin(
+            &base,
+            &url("https://api.example.com/v2/messages")
+        ));
+        assert!(same_origin(&base, &url("https://api.example.com:443/x")));
+        for other in [
+            "https://evil.example.net/v1/messages",
+            "http://api.example.com/v1/messages",
+            "https://api.example.com:8443/v1/messages",
+            "https://sub.api.example.com/v1/messages",
+        ] {
+            assert!(!same_origin(&base, &url(other)), "{other}");
+        }
+    }
     #[tokio::test]
     async fn request_options_and_safe_headers_override_presets_within_model_limits() {
         let cfg: ProviderCfg = serde_json::from_value(json!({"options":{"baseURL":"http://localhost/v1","apiKey":"configured-secret","maxTokens":500},"headers":{"x-mode":"preset"},"models":{"m":{"limit":{"output":1000}}}})).unwrap();

@@ -2123,6 +2123,7 @@
       file.diskVersion = result.version;
       file.saved = content;
       file.missing = false;
+      file.mixed = false;
       if (state.active === file) file.text = code().value;
       file.dirty = file.text !== file.saved;
       renderTabs();
