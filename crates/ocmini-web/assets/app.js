@@ -87,8 +87,9 @@
     toast(error && error.message ? error.message : String(error), true);
   };
 
-  async function api(method, path, body) {
+  async function api(method, path, body, signal) {
     const init = { method, headers: {}, cache: "no-store" };
+    if (signal) init.signal = signal;
     if (body !== undefined) {
       init.headers["content-type"] = "application/json";
       init.body = JSON.stringify(body);
@@ -119,14 +120,27 @@
     const root = state.dir.endsWith(state.sep) ? state.dir : state.dir + state.sep;
     return path.startsWith(root) ? path.slice(root.length) : path;
   }
+  // Paths follow the server's platform: on a POSIX server a backslash is an
+  // ordinary filename character, and a Windows UNC path keeps both slashes.
+  const windowsPaths = () => state.sep === "\\";
+  const separators = () => (windowsPaths() ? /[\\/]+/ : /\/+/);
   function normalizePath(path) {
     if (!path) return "";
     const sep = state.sep || "/";
-    const winDrive = path.match(/^([A-Za-z]:)[\\/]?/);
-    const prefix = winDrive ? winDrive[1] + sep : path.startsWith("/") || path.startsWith("\\") ? sep : "";
-    const rest = winDrive ? path.slice(winDrive[0].length) : prefix ? path.replace(/^[\\/]+/, "") : path;
+    let prefix = "";
+    let rest = path;
+    if (windowsPaths()) {
+      const unc = path.match(/^[\\/]{2}(?=[^\\/])/);
+      const drive = path.match(/^([A-Za-z]:)[\\/]?/);
+      if (unc) { prefix = "\\\\"; rest = path.slice(2); }
+      else if (drive) { prefix = drive[1] + sep; rest = path.slice(drive[0].length); }
+      else if (/^[\\/]/.test(path)) { prefix = sep; rest = path.replace(/^[\\/]+/, ""); }
+    } else if (path.startsWith("/")) {
+      prefix = "/";
+      rest = path.replace(/^\/+/, "");
+    }
     const parts = [];
-    for (const part of rest.split(/[\\/]+/)) {
+    for (const part of rest.split(separators())) {
       if (!part || part === ".") continue;
       if (part === "..") {
         if (parts.length && parts[parts.length - 1] !== "..") parts.pop();
@@ -139,16 +153,21 @@
   }
   function join(dir, name) {
     if (isAbsolute(name)) return normalizePath(name);
-    return normalizePath(dir.replace(/[\\/]+$/, "") + state.sep + name);
+    return normalizePath(dir.replace(windowsPaths() ? /[\\/]+$/ : /\/+$/, "") + state.sep + name);
   }
-  const isAbsolute = (path) => /^([A-Za-z]:)?[\\/]/.test(path);
+  const isAbsolute = (path) => (windowsPaths() ? /^([A-Za-z]:)?[\\/]/.test(path) : path.startsWith("/"));
   // Tools accept paths relative to the session directory; the file API needs absolute ones.
   const resolve = (path) => (isAbsolute(path) ? normalizePath(path) : join(state.dir, path));
   // Paths are truncated from the left with direction: rtl; LRI..PDI keeps the whole text LTR.
   const ltr = (text) => "\u2066" + text + "\u2069";
-  const basename = (path) => path.split(/[\\/]/).filter(Boolean).pop() || path;
+  const basename = (path) => path.split(separators()).filter(Boolean).pop() || path;
   function fileUri(path) {
-    const parts = path.replace(/\\/g, "/").split("/").map(encodeURIComponent).join("/");
+    const slashed = windowsPaths() ? path.replace(/\\/g, "/") : path;
+    if (windowsPaths() && slashed.startsWith("//")) {
+      // \\server\share\file is file://server/share/file.
+      return "file:" + slashed.split("/").map((part, index) => (index < 2 ? part : encodeURIComponent(part))).join("/");
+    }
+    const parts = slashed.split("/").map(encodeURIComponent).join("/");
     return "file://" + (parts.startsWith("/") ? "" : "/") + parts;
   }
   function ago(ms) {
@@ -199,9 +218,13 @@
   }
   const LIST = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
   const blockStart = (line) => /^\s*(```|~~~|#{1,6}\s|>|([-*+]|\d+[.)])\s)/.test(line) || /^\s*(---+|\*\*\*+|___+)\s*$/.test(line);
+  // Besides the blocks, records the last complete blank line at top level:
+  // nothing after it can change the blocks before it.
   function markdownBlocks(source) {
     const lines = String(source).split("\n");
     const out = [];
+    out.stableLine = -1;
+    out.stableCount = 0;
     for (let i = 0; i < lines.length; ) {
       const line = lines[i];
       const fence = line.match(/^\s*(`{3,}|~{3,})\s*([^\s`]*)/);
@@ -250,7 +273,14 @@
         out.push("<" + tag + ">" + items.map((t) => "<li>" + markdown(t).replace(/^<p>([\s\S]*)<\/p>$/, "$1") + "</li>").join("") + "</" + tag + ">");
         continue;
       }
-      if (!line.trim()) { i++; continue; }
+      if (!line.trim()) {
+        if (i < lines.length - 1) {
+          out.stableLine = i;
+          out.stableCount = out.length;
+        }
+        i++;
+        continue;
+      }
       const para = [];
       for (; i < lines.length && lines[i].trim() && !(para.length && blockStart(lines[i])); i++) para.push(inline(lines[i]));
       out.push("<p>" + para.join("<br>") + "</p>");
@@ -260,8 +290,21 @@
   function markdown(source) {
     return markdownBlocks(source).join("");
   }
+  // A streamed answer only grows: reuse the blocks of its settled prefix and
+  // parse just the part after the last top-level blank line.
+  function streamedBlocks(target, text) {
+    const cache = target._md && text.startsWith(target._md.prefix) ? target._md : { prefix: "", stable: [] };
+    const rest = text.slice(cache.prefix.length);
+    const tail = markdownBlocks(rest);
+    target._md = cache;
+    if (tail.stableLine >= 0) {
+      const settled = rest.split("\n").slice(0, tail.stableLine + 1).join("\n") + "\n";
+      target._md = { prefix: cache.prefix + settled, stable: cache.stable.concat(tail.slice(0, tail.stableCount)) };
+    }
+    return cache.stable.concat(tail);
+  }
   function updateMarkdown(target, text) {
-    const next = markdownBlocks(text || "");
+    const next = streamedBlocks(target, text || "");
     const prev = target._blocks;
     if (!prev || prev.length !== target.children.length) {
       target.innerHTML = next.join("");
@@ -390,9 +433,11 @@
     } catch (error) { fail(error); }
   }
   async function unarchiveSession(s) {
-    await api("PATCH", sessionPath(s.id), { archived: false }).catch(fail);
-    toast("Unarchived " + (s.title || s.id));
-    reloadSessions();
+    try {
+      await api("PATCH", sessionPath(s.id), { archived: false });
+      toast("Unarchived " + (s.title || s.id));
+      reloadSessions();
+    } catch (error) { fail(error); }
   }
   async function deleteSession(s) {
     if (!confirm(`Delete "${s.title}" and its subagent sessions? This cannot be undone.`)) return;
@@ -437,6 +482,9 @@
     history.replaceState(null, "", "#" + sid);
     const buffer = { sid, events: [] };
     loading = buffer;
+    // Only the latest request may apply its snapshot or report its failure.
+    const generation = ++openGeneration;
+    const stale = () => state.sid !== sid || generation !== openGeneration;
     try {
       const [session, page, permissions, forms, inbox, active] = await Promise.all([
         api("GET", sessionPath(sid)),
@@ -446,13 +494,17 @@
         api("GET", sessionPath(sid, "/inbox")),
         api("GET", "/api/session/active"),
       ]);
-      if (state.sid !== sid) {
+      if (stale()) {
         if (loading === buffer) loading = null;
         return;
       }
       state.session = session.data;
       if (session.data.location && session.data.location.directory !== state.dir) {
         await setDirectory(session.data.location.directory, true);
+        if (stale()) {
+          if (loading === buffer) loading = null;
+          return;
+        }
       }
       state.messages = [];
       state.byId.clear();
@@ -473,12 +525,14 @@
       watchRemote(sid);
     } catch (error) {
       if (loading === buffer) loading = null;
+      if (stale()) return;
       if (error.status === 404) {
         clearSession();
         toast("That session no longer exists", true);
       } else fail(error);
     }
   }
+  let openGeneration = 0;
   async function loadOlder() {
     if (!state.olderCursor || !state.sid) return;
     const sid = state.sid;
@@ -505,7 +559,9 @@
 
   async function ensureSession() {
     if (state.sid) return state.sid;
-    const body = { location: { directory: state.dir }, agent: $("#agent").value || "build" };
+    // Without a selection the server applies the directory's default agent.
+    const body = { location: { directory: state.dir } };
+    if ($("#agent").value) body.agent = $("#agent").value;
     if (state.selection) body.model = state.selection;
     if (state.sandboxPick) body.sandbox = state.sandboxPick;
     const created = await api("POST", "/api/session", body);
@@ -1002,12 +1058,20 @@
             if (message != null) replyPermission(p, "reject", message);
           } }))));
     }
+    // A form's answers live in its DOM; keep the node while the form is open.
     for (const form of state.forms.values()) {
       if (form.sessionID !== state.sid) continue;
-      cards.push(renderForm(form));
+      let node = formNodes.get(form.id);
+      if (!node) {
+        node = renderForm(form);
+        formNodes.set(form.id, node);
+      }
+      cards.push(node);
     }
+    for (const id of [...formNodes.keys()]) if (!state.forms.has(id)) formNodes.delete(id);
     box.replaceChildren(...cards);
   }
+  const formNodes = new Map();
   async function replyPermission(p, decision, message) {
     const body = { decision };
     if (message) body.message = message;
@@ -1086,22 +1150,36 @@
       renderStatus();
     }
   }
+  // Checks keep running while the session is open, so work another process
+  // starts later is noticed too; a failed check is retried.
   async function watchRemote(sid) {
     if (sid !== state.sid) return;
-    if (state.busy.has(sid)) return stopWatching();
+    clearTimeout(watchTimer);
+    const again = (ms) => {
+      if (sid === state.sid) watchTimer = setTimeout(() => watchRemote(sid), ms);
+    };
+    if (document.hidden) return again(5000);
+    if (state.busy.has(sid)) {
+      if (state.remote) {
+        state.remote = false;
+        watchSignature = "";
+        renderStatus();
+      }
+      return again(5000);
+    }
     let status;
     try {
       status = await api("GET", "/web/api/session/" + encodeURIComponent(sid) + "/status");
     } catch {
-      return;
+      return again(5000);
     }
     if (sid !== state.sid) return;
     if (!(status.busy && !status.local)) {
       if (state.remote) {
         stopWatching();
-        openSession(sid);
+        return openSession(sid);
       }
-      return;
+      return again(5000);
     }
     if (!state.remote) {
       state.remote = true;
@@ -1109,7 +1187,7 @@
     } else {
       await refreshHistory(sid).catch(() => {});
     }
-    watchTimer = setTimeout(() => watchRemote(sid), 2000);
+    again(2000);
   }
   async function refreshHistory(sid) {
     const page = await api("GET", sessionPath(sid, "/message?order=desc&limit=80"));
@@ -1261,8 +1339,11 @@
     renderAttachments();
   }
 
+  let submitting = false;
   async function submit(e) {
     if (e) e.preventDefault();
+    // Enter submits directly; a prompt already on its way is not sent again.
+    if (submitting) return;
     const input = $("#input");
     const text = input.value;
     if (!text.trim() && !state.attachments.length && !state.selectedSkills.length) return;
@@ -1289,6 +1370,11 @@
     }
     const send = $("#send");
     send.disabled = true;
+    submitting = true;
+    // Only what this submission sends is cleared when it is acknowledged;
+    // a draft typed or files attached meanwhile stay.
+    const sentAttachments = state.attachments.slice();
+    const sentSkills = state.selectedSkills.slice();
     try {
       const sid = await ensureSession();
       const delivery = $("#delivery").value;
@@ -1297,16 +1383,18 @@
       } else if (slash && state.commands.some((c) => c.name === slash[1])) {
         await api("POST", sessionPath(sid, "/command"), { name: slash[1], text: slash[2] || "", delivery });
       } else {
-        const body = { text, delivery };
-        if (state.attachments.length) body.files = state.attachments.map((a) => ({ uri: a.uri, name: a.name }));
-        if (state.selectedSkills.length) body.skills = state.selectedSkills.map((id) => ({ id }));
+        // The ID makes a retried request return the same receipt.
+        const id = "msg_web_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+        const body = { id, text, delivery };
+        if (sentAttachments.length) body.files = sentAttachments.map((a) => ({ uri: a.uri, name: a.name }));
+        if (sentSkills.length) body.skills = sentSkills.map((id) => ({ id }));
         const receipt = await api("POST", sessionPath(sid, "/prompt"), body);
         const item = receipt.data;
         if (item && !state.byId.has(item.id) && sid === state.sid && !delivered.has(item.id)) {
           state.pending.set(item.id, item);
         }
-        state.attachments = [];
-        state.selectedSkills = [];
+        state.attachments = state.attachments.filter((a) => !sentAttachments.includes(a));
+        state.selectedSkills = state.selectedSkills.filter((id) => !sentSkills.includes(id));
         renderAttachments();
       }
       if (text.trim() && state.promptHistory[state.promptHistory.length - 1] !== text.trim()) {
@@ -1314,15 +1402,18 @@
       }
       state.historyIndex = -1;
       state.historyDraft = "";
-      input.value = "";
-      autosize();
-      store.set("draft", "");
+      if (input.value === text) {
+        input.value = "";
+        autosize();
+        store.set("draft", "");
+      }
       stick = true;
       renderPending();
       scrollToBottom(true);
     } catch (error) {
       fail(error);
     } finally {
+      submitting = false;
       send.disabled = false;
       input.focus();
     }
@@ -1339,15 +1430,19 @@
     await api("POST", sessionPath(state.sid, "/interrupt")).catch(fail);
   }
   async function rewind(m) {
-    if (state.busy.has(state.sid)) return toast("Stop the agent before rewinding", true);
+    // Stage and commit act on the session the message belongs to, even if
+    // another one is selected meanwhile.
+    const sid = state.sid;
+    if (state.busy.has(sid)) return toast("Stop the agent before rewinding", true);
     if (!confirm("Remove this message and everything after it? Files are not restored.")) return;
     try {
-      await api("POST", sessionPath(state.sid, "/revert/stage"), { messageID: m.id, files: false });
-      await api("POST", sessionPath(state.sid, "/revert/commit"));
+      await api("POST", sessionPath(sid, "/revert/stage"), { messageID: m.id, files: false });
+      await api("POST", sessionPath(sid, "/revert/commit"));
+      if (state.sid !== sid) return;
       const input = $("#input");
       if (!input.value.trim()) input.value = m.text || "";
       autosize();
-      await openSession(state.sid);
+      await openSession(sid);
     } catch (error) { fail(error); }
   }
   async function forkSession(before) {
@@ -1824,6 +1919,9 @@
       throw error;
     }
     const bytes = await response.arrayBuffer();
+    const head = new Uint8Array(bytes, 0, Math.min(3, bytes.byteLength));
+    // The decoder drops a byte-order mark; remember it so a save keeps it.
+    const bom = head.length === 3 && head[0] === 0xef && head[1] === 0xbb && head[2] === 0xbf;
     let text;
     let readonly = false;
     try {
@@ -1832,7 +1930,16 @@
       text = new TextDecoder("utf-8").decode(bytes);
       readonly = true;
     }
-    return { text, readonly, version: response.headers.get("x-ocmini-version") };
+    // The editor works in LF, as a textarea reports its value; a CRLF file is
+    // written back with CRLF. A file mixing both cannot round-trip.
+    const crlf = text.includes("\r\n");
+    const mixed = crlf && /(^|[^\r])\n/.test(text);
+    if (crlf) text = text.replace(/\r\n/g, "\n");
+    return { text, readonly, bom, crlf: crlf && !mixed, mixed, version: response.headers.get("x-ocmini-version") };
+  }
+  // The bytes a save writes for the editor's text.
+  function encodeText(file, text) {
+    return (file.bom ? "\uFEFF" : "") + (file.crlf ? text.replace(/\n/g, "\r\n") : text);
   }
   const opening = new Map();
   async function openFile(path, quiet = false) {
@@ -1850,7 +1957,8 @@
         file = state.files.find((f) => f.path === path);
         if (!file) {
           file = { path, name: basename(path), text: loaded.text, saved: loaded.text, version: loaded.version,
-            diskVersion: loaded.version, readonly: loaded.readonly, dirty: false, scroll: [0, 0], cursor: [0, 0] };
+            diskVersion: loaded.version, readonly: loaded.readonly, bom: loaded.bom, crlf: loaded.crlf, mixed: loaded.mixed,
+            dirty: false, scroll: [0, 0], cursor: [0, 0] };
           if (loaded.readonly) toast(basename(path) + " is not valid UTF-8; opened read-only", true);
           state.files.push(file);
         }
@@ -1995,13 +2103,20 @@
       insert("\n" + indent);
     }
   }
-  async function save(force = false) {
-    const file = state.active;
+  // A save, and any overwrite confirmed after a conflict, stays bound to the
+  // file and text it started with, whichever tab is active by then.
+  async function save(force = false, target = state.active, captured) {
+    const file = target;
     if (!file || file.readonly) return;
-    stash();
-    const content = file.text;
-    const body = { path: file.path, content };
-    if (!force && !file.missing) body.version = file.version;
+    if (file === state.active) stash();
+    const content = captured === undefined ? file.text : captured;
+    if (file.mixed && !force && !confirm(file.name + " mixes CRLF and LF line endings. Saving writes LF line endings throughout.")) return;
+    const body = { path: file.path, content: encodeText(file, content) };
+    if (!force) {
+      // A deleted file is recreated only if nothing else recreated it meanwhile.
+      if (file.missing) body.create = true;
+      else body.version = file.version;
+    }
     try {
       const result = await api("PUT", "/web/api/fs/write", body);
       file.version = result.version;
@@ -2014,9 +2129,10 @@
       toast("Saved " + file.name);
       refreshTree();
     } catch (error) {
-      if (error.status === 409 && error.data && error.data._tag === "FileChangedError") {
-        if (confirm(file.name + " changed on disk since you opened it (perhaps by the agent).\n\nOK overwrites it with your version. Cancel keeps the disk version; use Reload to see it.")) {
-          return save(true);
+      const tag = error.status === 409 && error.data && error.data._tag;
+      if (tag === "FileChangedError" || tag === "FileExistsError") {
+        if (confirm(file.name + (tag === "FileExistsError" ? " was created again on disk since it was deleted." : " changed on disk since you opened it (perhaps by the agent).") + "\n\nOK overwrites it with your version. Cancel keeps the disk version; use Reload to see it.")) {
+          return save(true, file, content);
         }
         return;
       }
@@ -2032,6 +2148,9 @@
       version: loaded.version,
       diskVersion: loaded.version,
       readonly: loaded.readonly,
+      bom: loaded.bom,
+      crlf: loaded.crlf,
+      mixed: loaded.mixed,
       dirty: false,
       missing: false,
     });
@@ -2251,14 +2370,27 @@
           onclick: () => { $("#modal").close(); openFile(item.path); },
         })));
     };
+    // A newer query or closing the dialog cancels the search in flight; the
+    // server stops scanning when its client goes away.
+    let controller = null;
     const search = async () => {
+      if (controller) controller.abort();
+      const mine = (controller = new AbortController());
       try {
-        const res = await api("GET", "/web/api/fs/find?" + q({ root: state.dir, query: input.value.trim(), limit: 80 }));
+        const res = await api("GET", "/web/api/fs/find?" + q({ root: state.dir, query: input.value.trim(), limit: 80 }), undefined, mine.signal);
+        if (mine !== controller) return;
         results = res.entries || [];
         selected = 0;
         renderList();
-      } catch (error) { fail(error); }
+      } catch (error) {
+        if (mine === controller && error.name !== "AbortError") fail(error);
+      }
     };
+    $("#modal").addEventListener("close", () => {
+      clearTimeout(timer);
+      if (controller) controller.abort();
+      controller = null;
+    }, { once: true });
     input.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(search, 120); });
     input.addEventListener("keydown", (e) => {
       if (e.key === "ArrowDown") { e.preventDefault(); if (results.length) { selected = (selected + 1) % results.length; renderList(); } }

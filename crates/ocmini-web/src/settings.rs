@@ -91,20 +91,20 @@ fn directory(raw: &str) -> Result<String> {
     )?)
 }
 
-/// The file a scope's settings are written to: an existing `opencode.json`,
-/// else an existing `opencode.jsonc`, else a new `opencode.json`.
+/// The file a scope's settings are written to: the one whose values take
+/// effect. The loader merges `opencode.jsonc` after `opencode.json`, so an
+/// existing `opencode.jsonc` wins; otherwise `opencode.json`, existing or new.
 fn config_file(scope: &str, directory: &str) -> Result<PathBuf> {
     let folder = match scope {
         "global" => PathBuf::from(ocmini_core::config::config_home()).join("opencode"),
         "project" => PathBuf::from(directory),
         _ => return Err(WebError::invalid("scope must be global or project")),
     };
-    let json = folder.join("opencode.json");
     let jsonc = folder.join("opencode.jsonc");
-    Ok(if !json.exists() && jsonc.exists() {
+    Ok(if jsonc.exists() {
         jsonc
     } else {
-        json
+        folder.join("opencode.json")
     })
 }
 
@@ -391,5 +391,10 @@ mod tests {
         let state = scope_state(&plain);
         assert_eq!(state["editable"], true);
         assert_eq!(state["values"], json!({"model":"a/b","sandbox":"off"}));
+        // With both present, the file whose values take effect is edited.
+        let directory = root.path().to_str().unwrap();
+        assert_eq!(config_file("project", directory).ok(), Some(path.clone()));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(config_file("project", directory).ok(), Some(plain));
     }
 }
