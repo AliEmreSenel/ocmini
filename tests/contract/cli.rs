@@ -367,6 +367,52 @@ async fn run_command_appends_piped_stdin_to_the_prompt() {
 }
 
 #[tokio::test]
+async fn piped_interactive_runs_treat_each_line_as_a_turn() {
+    let mut provider = Provider::start(vec![
+        text_script("first ok", ""),
+        text_script("second ok", ""),
+    ])
+    .await;
+    let server = TestServer::start(&provider, json!({})).await;
+    let mut command = configured_command(server.root.path(), &server.directory);
+    let mut child = command
+        .args([
+            "run",
+            "--auto",
+            "-i",
+            "-m",
+            "mock/test-model",
+            "opening prompt",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(b"follow up\n/quit\nnever sent\n")
+            .await
+            .unwrap();
+    }
+    let output = child.wait_with_output().await.unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let first = provider.request().await["messages"].to_string();
+    assert!(first.contains("opening prompt"), "{first}");
+    assert!(!first.contains("follow up"), "{first}");
+    let second = provider.request().await["messages"].to_string();
+    assert!(second.contains("follow up"), "{second}");
+    assert!(
+        !second.contains("/quit") && !second.contains("never sent"),
+        "{second}"
+    );
+}
+
+#[tokio::test]
 async fn configured_reasoning_options_replace_the_catalog_variants() {
     // OpenCode 1.19.3: provider.<id>.models.<id>.reasoning_options declares the
     // reasoning controls a model accepts. They build the variants a client can
@@ -503,6 +549,7 @@ async fn piped_run_requires_auto_for_shell_and_filters_terminal_controls() {
     let marker = server.directory.join("shell-started");
     let output = configured_command(server.root.path(), &server.directory)
         .args(["run", "attempt shell"])
+        .stdin(Stdio::null())
         .output()
         .await
         .unwrap();
@@ -513,6 +560,7 @@ async fn piped_run_requires_auto_for_shell_and_filters_terminal_controls() {
 
     let output = configured_command(server.root.path(), &server.directory)
         .args(["run", "--auto", "allow shell"])
+        .stdin(Stdio::null())
         .output()
         .await
         .unwrap();

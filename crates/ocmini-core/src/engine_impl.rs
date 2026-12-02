@@ -127,13 +127,26 @@ impl Drop for AdmissionGuard {
 
 #[derive(Clone, Default)]
 pub struct Engine {
+    /// The sandbox registries this engine has served, normally one per
+    /// runtime, so an abort can stop runner jobs without a key per session.
     #[cfg(feature = "sandbox")]
-    sandboxes: Arc<Mutex<HashMap<String, std::sync::Weak<crate::sandbox::Registry>>>>,
+    sandboxes: Arc<Mutex<Vec<std::sync::Weak<crate::sandbox::Registry>>>>,
     running: Arc<(Mutex<HashMap<String, SessionSlot>>, Condvar)>,
     admissions: Arc<Mutex<HashMap<String, Admitting>>>,
 }
 
 impl Engine {
+    #[cfg(feature = "sandbox")]
+    fn remember_sandbox(&self, registry: &Arc<crate::sandbox::Registry>) {
+        let mut registries = self.sandboxes.lock().unwrap();
+        registries.retain(|known| known.strong_count() > 0);
+        if !registries
+            .iter()
+            .any(|known| std::ptr::eq(known.as_ptr(), Arc::as_ptr(registry)))
+        {
+            registries.push(Arc::downgrade(registry));
+        }
+    }
     fn lock_running(&self) -> MutexGuard<'_, HashMap<String, SessionSlot>> {
         self.running.0.lock().unwrap()
     }
@@ -283,10 +296,7 @@ impl Engine {
 
     async fn drain(&self, app: App, sid: String, cancel: CancellationToken) {
         #[cfg(feature = "sandbox")]
-        self.sandboxes
-            .lock()
-            .unwrap()
-            .insert(sid.clone(), Arc::downgrade(&app.sandbox));
+        self.remember_sandbox(&app.sandbox);
         // Keep the ownership lease fresh while this instance owns the session,
         // so a sibling instance's restart recovery ignores its live work.
         let heartbeat = {

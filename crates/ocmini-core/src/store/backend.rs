@@ -313,6 +313,7 @@ storage {
     fn has_waiting(&self, sid: &str) -> Result<bool, OperationError>;
     fn is_pending_message(&self, id: &str) -> Result<bool, OperationError>;
     fn is_undelivered(&self, id: &str) -> Result<bool, OperationError>;
+    fn last_user_info(&self, sid: &str) -> Result<Option<MessageInfo>, OperationError>;
     fn todos(&self, sid: &str) -> Result<Value, OperationError>;
     fn set_todos(&self, sid: &str, todos: &Value) -> Result<(), OperationError>;
 
@@ -409,6 +410,14 @@ storage {
         after: Option<i64>,
         descending: bool,
         limit: usize,
+    ) -> Result<Vec<(i64, MessageWithParts)>, OperationError>;
+    fn v2_page_of(
+        &self,
+        sid: &str,
+        after: Option<i64>,
+        descending: bool,
+        limit: usize,
+        kind: Option<&str>,
     ) -> Result<Vec<(i64, MessageWithParts)>, OperationError>;
     fn v2_instruction(
         &self,

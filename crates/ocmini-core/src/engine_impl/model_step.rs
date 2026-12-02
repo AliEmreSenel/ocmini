@@ -210,10 +210,14 @@ pub(super) fn record_step(
         parts: Vec::new(),
     })?;
     let mut step = json!({"id":hex_id("prt_"),"sessionID":info.session_id,"messageID":info.id,"type":"step-finish","reason":finish,"cost":cost,"tokens":usage});
+    // The native metadata can hold the whole answer and its tool arguments.
+    // It is stored once, on the assistant info that replay and the v2
+    // `native` view read; the live part event still carries it for hooks.
+    app.store.update_part(&info.session_id, &step)?;
     if let Some(metadata) = info.extra.get("providerMetadata") {
         step["providerMetadata"] = metadata.clone();
     }
-    crate::messages::update_part(app, &step)?;
+    crate::messages::announce_part(app, &step);
     Ok(())
 }
 

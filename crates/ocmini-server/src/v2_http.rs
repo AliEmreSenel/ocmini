@@ -1136,7 +1136,10 @@ async fn messages(
     let mut more = false;
     let mut scan_after = after;
     loop {
-        let rows = st.app.store.v2_page(&sid, scan_after, descending, limit)?;
+        let rows =
+            st.app
+                .store
+                .v2_page_of(&sid, scan_after, descending, limit, filter_type.as_deref())?;
         let fetched_more = rows.len() > limit;
         let page_len = rows.len();
         for (seq, m) in rows {

@@ -142,3 +142,67 @@ fn session_callbacks_and_filters_use_the_compiled_backend() {
     assert!(calls.lock().unwrap().contains(&"mutate_session"));
     assert!(calls.lock().unwrap().contains(&"list_sessions_filtered"));
 }
+
+#[test]
+fn recovery_settles_a_crashed_v2_execution() {
+    let root = crate::test_tempdir().unwrap();
+    let path = root.path().join("history.db");
+    let store = Store::from_backend(SqliteBackend::open(&path, "crashed").unwrap());
+    let session = Session::new("v2", "/work");
+    store.create_session(&session).unwrap();
+    store.v2_update(&session.id, &json!({"busy": 10})).unwrap();
+    store.claim(&session.id).unwrap();
+    drop(store);
+    // The crashed process's lease runs out without a release.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE owner SET lease_expires=0", [])
+        .unwrap();
+    let recovered = Store::from_backend(SqliteBackend::open(&path, "restarted").unwrap());
+    crate::hooks::recover(recovered.backend()).unwrap();
+    let state = recovered.v2_state(&session.id).unwrap();
+    assert_eq!(state["outcome"], "interrupted");
+    assert!(state["idle"].as_i64().unwrap() > 10);
+    assert!(!recovered.is_busy(&session.id).unwrap());
+    let history = recovered.v2_page(&session.id, None, false, 10).unwrap();
+    assert!(history.iter().any(|(_, m)| {
+        crate::v2::wire::message(m)
+            .is_some_and(|v| v["type"] == "idle" && v["outcome"] == "interrupted")
+    }));
+    // A second recovery pass finds nothing left to settle.
+    crate::hooks::recover(recovered.backend()).unwrap();
+    assert_eq!(
+        recovered
+            .v2_page(&session.id, None, false, 10)
+            .unwrap()
+            .len(),
+        history.len()
+    );
+}
+
+#[test]
+fn an_instance_that_lost_its_lease_cannot_settle_pending_input() {
+    let root = crate::test_tempdir().unwrap();
+    let path = root.path().join("history.db");
+    let store = Store::from_backend(SqliteBackend::open(&path, "stalled").unwrap());
+    let session = Session::new("leased", "/work");
+    store.create_session(&session).unwrap();
+    store.claim(&session.id).unwrap();
+    let user = message(&session, "msg_waiting", "user");
+    let request = PromptRequest {
+        message_id: Some(user.info.id.clone()),
+        ..Default::default()
+    };
+    assert!(store.admit(&request, &user).unwrap());
+    // A successor takes the session over while this instance is stalled.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE owner SET instance_id='successor',lease_token='successor:lease',lease_expires=?1",
+            [crate::types::now_ms() + 60_000],
+        )
+        .unwrap();
+    assert!(store.cancel_pending(&session.id).is_err());
+    assert!(store.pause_pending(&session.id).is_err());
+    assert_eq!(store.v2_inbox(&session.id).unwrap().len(), 1);
+}

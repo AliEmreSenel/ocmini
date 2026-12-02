@@ -187,6 +187,35 @@ pub fn content(part: &Value) -> Option<Value> {
         _ => None,
     }
 }
+/// The record type `message` projects for this header, read from the header
+/// alone. A filtered history read uses it to skip loading other records.
+pub fn message_type(i: &crate::types::MessageInfo) -> Option<&str> {
+    if i.extra.get("ocminiV2Cancelled") == Some(&Value::Bool(true)) {
+        return None;
+    }
+    if let Some(value) = i.extra.get("ocminiV2") {
+        return value["type"].as_str();
+    }
+    if i.extra
+        .get("command")
+        .is_some_and(|v| v == "__ocmini_compact")
+    {
+        return None;
+    }
+    if i.summary == Some(true) || i.agent.as_deref() == Some("compaction") {
+        return Some("compaction");
+    }
+    match i.role.as_str() {
+        "user" => Some(
+            i.extra
+                .get("ocminiV2Input")
+                .and_then(|v| v["kind"].as_str())
+                .unwrap_or("user"),
+        ),
+        "assistant" => Some("assistant"),
+        _ => None,
+    }
+}
 pub fn message(m: &MessageWithParts) -> Option<Value> {
     let i = &m.info;
     if i.extra.get("ocminiV2Cancelled") == Some(&Value::Bool(true)) {

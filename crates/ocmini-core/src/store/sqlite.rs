@@ -103,6 +103,8 @@ impl SqliteBackend {
     pub fn list_sessions_readonly(
         path: &Path,
         directory: Option<&str>,
+        roots: bool,
+        limit: Option<usize>,
     ) -> Result<Vec<Session>, OperationError> {
         if !path.exists() {
             return Ok(Vec::new());
@@ -127,7 +129,9 @@ impl SqliteBackend {
                 instance: "readonly".into(),
                 claims: Mutex::new(HashMap::new()),
             };
-            store.list_sessions(directory.as_deref())
+            // Filters and the limit run in the query, so a short listing does
+            // not load and decode every saved session.
+            store.list_sessions_filtered(directory.as_deref(), roots, limit, |_| true)
         })
     }
 
@@ -784,6 +788,21 @@ impl SqliteBackend {
                 .optional()?;
             raw.map(|raw| serde_json::from_str(&raw).map_err(data_error))
                 .transpose()
+        })
+    }
+
+    /// The latest user turn's header, without its parts or the rest of the
+    /// history.
+    pub fn last_user_info(&self, sid: &str) -> Result<Option<MessageInfo>, OperationError> {
+        self.with_read(|c| {
+            c.query_row(
+                "SELECT json FROM message WHERE session_id=?1 AND role='user' ORDER BY time_created DESC,rowid DESC LIMIT 1",
+                params![sid],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|raw| serde_json::from_str(&raw).map_err(data_error))
+            .transpose()
         })
     }
 

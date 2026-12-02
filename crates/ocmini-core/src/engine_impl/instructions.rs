@@ -152,7 +152,7 @@ async fn system_prompt_base(
             system.push_str("\n\n");
             system.push_str(prompt);
         }
-        let skills = tools::skill_list_with_paths(Some(directory), &cfg.skill_paths());
+        let skills = tools::skill_summaries_with_paths(Some(directory), &cfg.skill_paths());
         if !skills.is_empty() {
             system.push_str(
                 "\n\nAvailable skills (load their instructions with the skill tool when relevant):",

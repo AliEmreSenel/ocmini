@@ -153,6 +153,19 @@ impl SqliteBackend {
         descending: bool,
         limit: usize,
     ) -> Result<Vec<(i64, MessageWithParts)>, OperationError> {
+        self.v2_page_of(sid, after, descending, limit, None)
+    }
+    /// A page of public history. With `kind`, only rows of that record type
+    /// get their parts: the others are returned as headers, so a filtered
+    /// read does not load the text, tool output and media it will discard.
+    pub fn v2_page_of(
+        &self,
+        sid: &str,
+        after: Option<i64>,
+        descending: bool,
+        limit: usize,
+        kind: Option<&str>,
+    ) -> Result<Vec<(i64, MessageWithParts)>, OperationError> {
         self.with_read(|c| {
             let tx = c.unchecked_transaction()?;
             let direction = if descending { "DESC" } else { "ASC" };
@@ -196,7 +209,26 @@ impl SqliteBackend {
                 });
             }
             drop(q);
-            attach_parts(&tx, sid, &ids, &mut messages)?;
+            match kind {
+                None => attach_parts(&tx, sid, &ids, &mut messages)?,
+                Some(kind) => {
+                    let wanted: Vec<usize> = (0..messages.len())
+                        .filter(|&n| crate::v2::wire::message_type(&messages[n].info) == Some(kind))
+                        .collect();
+                    let ids: Vec<String> = wanted.iter().map(|&n| ids[n].clone()).collect();
+                    let mut selected: Vec<MessageWithParts> = wanted
+                        .iter()
+                        .map(|&n| MessageWithParts {
+                            info: messages[n].info.clone(),
+                            parts: Vec::new(),
+                        })
+                        .collect();
+                    attach_parts(&tx, sid, &ids, &mut selected)?;
+                    for (n, message) in wanted.into_iter().zip(selected) {
+                        messages[n].parts = message.parts;
+                    }
+                }
+            }
             tx.commit()?;
             Ok(seqs.into_iter().zip(messages).collect())
         })

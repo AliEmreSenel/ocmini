@@ -18,19 +18,26 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 
 /// Lazy detached OS-thread stdin line reader so Tokio runtime teardown never
 /// blocks waiting on an unanswered stdin read after Ctrl+C or turn completion.
+/// The thread reads a line only when one is requested, so no read is left
+/// outstanding to take input meant for the full TUI after a handoff.
 #[derive(Default)]
 struct StdinLines {
-    rx: Option<mpsc::UnboundedReceiver<std::io::Result<String>>>,
+    channel: Option<(
+        std::sync::mpsc::Sender<()>,
+        mpsc::UnboundedReceiver<std::io::Result<String>>,
+    )>,
+    requested: bool,
 }
 
 impl StdinLines {
     async fn next_line(&mut self) -> std::io::Result<Option<String>> {
-        let rx = self.rx.get_or_insert_with(|| {
+        let (request, rx) = self.channel.get_or_insert_with(|| {
+            let (request, requests) = std::sync::mpsc::channel::<()>();
             let (tx, rx) = mpsc::unbounded_channel();
             std::thread::spawn(move || {
                 let stdin = std::io::stdin();
                 let mut reader = std::io::BufReader::new(stdin.lock());
-                loop {
+                while requests.recv().is_ok() {
                     let mut line = String::new();
                     match reader.read_line(&mut line) {
                         Ok(0) => break,
@@ -52,9 +59,19 @@ impl StdinLines {
                     }
                 }
             });
-            rx
+            (request, rx)
         });
-        match rx.recv().await {
+        // A cancelled wait leaves its read in flight; the next call takes that
+        // line instead of asking for another.
+        if !self.requested {
+            if request.send(()).is_err() {
+                return Ok(None);
+            }
+            self.requested = true;
+        }
+        let line = rx.recv().await;
+        self.requested = false;
+        match line {
             Some(Ok(line)) => Ok(Some(line)),
             Some(Err(error)) => Err(error),
             None => Ok(None),
@@ -94,8 +111,23 @@ pub async fn run(app: App, args: crate::RunArgs) -> Result<(), OperationError> {
         .map(|s| Ok(s.directory.clone()))
         .unwrap_or_else(|| sessions::directory(args.dir.as_deref().unwrap_or(".")))?;
     let app = app.for_directory(&directory)?;
+    let mut lines = StdinLines::default();
     let mut text = args.message.join(" ");
-    if !std::io::stdin().is_terminal() {
+    if !std::io::stdin().is_terminal() && args.interactive {
+        // Piped interactive input is a line loop: without a message argument
+        // the first line is the first prompt, and each later line follows it.
+        if text.is_empty() {
+            while let Some(line) = lines.next_line().await.map_err(|e| e.to_string())? {
+                if matches!(line.trim(), "/exit" | "/quit") {
+                    return Ok(());
+                }
+                if !line.trim().is_empty() {
+                    text = line;
+                    break;
+                }
+            }
+        }
+    } else if !std::io::stdin().is_terminal() {
         let mut piped = String::new();
         std::io::stdin()
             .read_to_string(&mut piped)
@@ -153,7 +185,7 @@ pub async fn run(app: App, args: crate::RunArgs) -> Result<(), OperationError> {
     if args.fork {
         session = sessions::fork(&app, &session, None).await?;
     }
-    let (app, _) = crate::client::activate(&app, &session, &mut request)?;
+    let app = crate::client::enter(&app, &session, &mut request)?;
     let json = args.format == "json";
     let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let deny_unattended_tools = !tty && !args.auto;
@@ -170,7 +202,6 @@ pub async fn run(app: App, args: crate::RunArgs) -> Result<(), OperationError> {
     );
     let engine = Engine::new();
     let mut events = bus().subscribe();
-    let mut lines = StdinLines::default();
     let shutdown = crate::client::shutdown_signal().map_err(|e| e.to_string())?;
     tokio::pin!(shutdown);
     loop {

@@ -4,33 +4,62 @@ use crate::events as event;
 use crate::types::{BusEvent, MessageWithParts, PromptRequest};
 use std::collections::{HashMap, VecDeque};
 
-/// Enter the saved scope and apply explicit selections over the last user turn.
+/// Enter the saved scope, fill the selection, and load the transcript.
 pub fn activate(
     app: &crate::engine::App,
     session: &crate::types::Session,
     request: &mut PromptRequest,
 ) -> Result<(crate::engine::App, Vec<MessageWithParts>), crate::types::OperationError> {
-    crate::sessions::reject_correlated_reentry(&session.id)?;
-    let app = app.for_directory(&session.directory)?;
-    crate::sessions::start_sandbox(&app, session)?;
+    let app = enter(app, session, request)?;
     let history = app.store.messages(&session.id)?;
-    restore_selection(&history, request);
     Ok((app, history))
 }
 
-pub fn restore_selection(history: &[MessageWithParts], request: &mut PromptRequest) {
-    if let Some(previous) = history
-        .iter()
-        .rev()
-        .find(|message| message.info.role == "user")
-    {
-        request.model = request.model.take().or_else(|| previous.info.model.clone());
-        request.agent = request.agent.take().or_else(|| previous.info.agent.clone());
-        request.variant = request
-            .variant
-            .take()
-            .or_else(|| previous.info.variant.clone());
+/// Enter the saved scope and fill unset selections. Explicit flags win, then
+/// the session's current saved selection, then its last user turn.
+pub fn enter(
+    app: &crate::engine::App,
+    session: &crate::types::Session,
+    request: &mut PromptRequest,
+) -> Result<crate::engine::App, crate::types::OperationError> {
+    crate::sessions::reject_correlated_reentry(&session.id)?;
+    let app = app.for_directory(&session.directory)?;
+    crate::sessions::start_sandbox(&app, session)?;
+    let mut saved_model = false;
+    if app.v2.enabled(&session.id) {
+        let state = app.store.v2_state(&session.id)?;
+        if request.model.is_none() {
+            request.model = state
+                .get("model")
+                .filter(|model| !model.is_null())
+                .map(crate::v2::wire::model_in)
+                .transpose()?;
+            // A saved model brings its own variant, not an older turn's.
+            if request.model.is_some() {
+                saved_model = true;
+                if request.variant.is_none() {
+                    request.variant = state["model"]["variant"].as_str().map(str::to_owned);
+                }
+            }
+        }
+        if request.agent.is_none() {
+            request.agent = state["agent"].as_str().map(str::to_owned);
+        }
     }
+    if let Some(previous) = app.store.last_user_info(&session.id)? {
+        let variant = saved_model.then(|| request.variant.clone());
+        restore_selection(&previous, request);
+        if let Some(variant) = variant {
+            request.variant = variant;
+        }
+    }
+    Ok(app)
+}
+
+pub fn restore_selection(previous: &crate::types::MessageInfo, request: &mut PromptRequest) {
+    request.model = request.model.take().or_else(|| previous.model.clone());
+    request.agent = request.agent.take().or_else(|| previous.agent.clone());
+    request.variant = request.variant.take().or_else(|| previous.variant.clone());
 }
 
 pub fn event_session(event: &BusEvent) -> Option<&str> {

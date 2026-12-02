@@ -64,10 +64,7 @@ impl EngineApi for Engine {
         let app = app.for_directory(&session.directory)?;
         crate::sessions::start_sandbox(&app, &session)?;
         #[cfg(feature = "sandbox")]
-        self.sandboxes
-            .lock()
-            .unwrap()
-            .insert(sid.clone(), Arc::downgrade(&app.sandbox));
+        self.remember_sandbox(&app.sandbox);
         let mid = request
             .message_id
             .get_or_insert_with(|| hex_id("msg_"))
@@ -227,9 +224,21 @@ impl EngineApi for Engine {
                 .store
                 .get_session(&sid)?
                 .ok_or_else(|| OperationError::not_found("Session not found"))?;
-            let mut guard = self.lock_settled(&sid);
             let mid = request.message_id.clone().unwrap_or_else(|| hex_id("msg_"));
             validate_message_id(&mid, request.v2.is_some() || app.v2.enabled(&sid))?;
+            // Reading and encoding attachments can take a while; do it before
+            // taking the engine-wide lock that admissions and interrupts for
+            // every session share. A retried ID keeps its stored snapshot.
+            let snapshotted = app.store.message_owner(&mid)?.is_none();
+            if snapshotted {
+                validate_parts(&request.parts, request.part_scope())?;
+                for part in &mut request.parts {
+                    if part["type"] == "file" {
+                        crate::attachments::snapshot(part).map_err(OperationError::invalid)?;
+                    }
+                }
+            }
+            let mut guard = self.lock_settled(&sid);
             let (tx, rx) = oneshot::channel();
             if let Some(owner) = app.store.message_owner(&mid)? {
                 if owner != sid {
@@ -316,7 +325,7 @@ impl EngineApi for Engine {
             let agent = normalize_request(&cfg, &app, &sid, &mut request)?;
             let mut seen_parts = HashSet::new();
             for part in &mut request.parts {
-                if part["type"] == "file" {
+                if part["type"] == "file" && !snapshotted {
                     crate::attachments::snapshot(part)?;
                 }
                 let id = part["id"]
@@ -454,14 +463,17 @@ impl EngineApi for Engine {
 
     fn abort(&self, sid: &str) {
         #[cfg(feature = "sandbox")]
-        if let Some(registry) = self
-            .sandboxes
-            .lock()
-            .unwrap()
-            .get(sid)
-            .and_then(std::sync::Weak::upgrade)
         {
-            registry.stop_jobs(sid);
+            let registries: Vec<_> = self
+                .sandboxes
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .collect();
+            for registry in registries {
+                registry.stop_jobs(sid);
+            }
         }
 
         crate::blocking::run(|| {
