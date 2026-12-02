@@ -19,9 +19,22 @@ struct Entry {
     settings: Arc<Value>,
     policy: Option<Policy>,
     runner: Option<Arc<Runner>>,
+    /// Identifies `runner`, so a file handle can tell whether the runner that
+    /// created it is still the one serving the session.
+    generation: u64,
+    /// Cancels work the host runs for the session outside any runner when the
+    /// session's execution environment changes.
+    host: CancellationToken,
+}
+/// Each started runner gets a new generation.
+fn next_generation() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 pub struct Registry {
     entries: Mutex<HashMap<String, Entry>>,
+    /// Serializes settings changes so each merges against the saved row.
+    updates: Mutex<()>,
     folder: PathBuf,
     overrides: Overrides,
     preset: Option<String>,
@@ -41,6 +54,7 @@ impl Registry {
             .map_err(|e| OperationError::sandbox_refused(ocmini_sandbox::refusal(e)))?;
         let registry = Self {
             entries: Default::default(),
+            updates: Default::default(),
             folder,
             overrides,
             preset: std::env::var("OCMINI_SANDBOX_PRESET")
@@ -219,6 +233,14 @@ impl Registry {
                     .map_err(|e| OperationError::invalid(format!("Invalid sandbox rules: {e}")))
             })
             .transpose()?;
+        // A preset-only and a rules-only change must not each replace the
+        // other's field from an older snapshot: merge one at a time, against
+        // the saved row.
+        let _update = self.updates.lock().unwrap();
+        let session = &app
+            .store
+            .get_session(&session.id)?
+            .ok_or_else(|| OperationError::not_found("Session not found"))?;
         let mut settings = match preset {
             Some(preset) => {
                 let mut settings = self.preset_settings(&session.directory, preset)?;
@@ -277,6 +299,7 @@ impl Registry {
         }
         let tree = tree(&entries, &session.id);
         let mut moved = Vec::new();
+        let mut stopped = Vec::new();
         for id in &tree {
             let entry = entries.get_mut(id).expect("tree entry");
             if entry.settings == saved {
@@ -284,19 +307,26 @@ impl Registry {
             }
             entry.settings = saved.clone();
             entry.policy = policy.clone();
-            if let Some(runner) = entry.runner.take() {
-                runner.stop("Sandbox settings changed");
-            }
-            // Jobs started without a sandbox must not outlive a new one.
+            stopped.extend(entry.runner.take());
+            // A command the host is running for the session, outside any
+            // runner, must not keep its old grants either.
+            std::mem::replace(&mut entry.host, CancellationToken::new()).cancel();
+            // Jobs started without a sandbox must not outlive a new one, and
+            // file changes prepared for the old environment cannot commit in
+            // the new one; their path reservations end here.
             crate::tools::cancel_background_jobs(id);
+            app.effects.end(id);
             moved.push(id.clone());
         }
-        if let Some(policy) = &policy {
-            for id in moved {
-                if !app.store.is_busy(&id)? {
+        let mut restart = || -> Result<(), OperationError> {
+            let Some(policy) = &policy else {
+                return Ok(());
+            };
+            for id in &moved {
+                if !app.store.is_busy(id)? {
                     continue;
                 }
-                let Some(current) = app.store.get_session(&id)? else {
+                let Some(current) = app.store.get_session(id)? else {
                     continue;
                 };
                 let runner = Runner::start(&current, policy.clone()).map_err(|e| {
@@ -305,9 +335,21 @@ impl Registry {
                         e.message
                     ))
                 })?;
-                entries.get_mut(&id).expect("tree entry").runner = Some(runner);
+                let entry = entries.get_mut(id).expect("tree entry");
+                entry.runner = Some(runner);
+                entry.generation = next_generation();
             }
+            Ok(())
+        };
+        let restarted = restart();
+        drop(entries);
+        // New runners serve the tree from here on. Stopping an old one waits
+        // for it to end its jobs; tool dispatch in other sessions must not
+        // wait behind it.
+        for runner in stopped {
+            runner.stop("Sandbox settings changed");
         }
+        restarted?;
         Ok((*saved).clone())
     }
     /// Background jobs still running in a root session tree's runners. A
@@ -391,6 +433,7 @@ impl Registry {
             if entry.runner.is_none() {
                 if let Some(policy) = &entry.policy {
                     entry.runner = Some(Runner::start(session, policy.clone())?);
+                    entry.generation = next_generation();
                 }
             }
             return Ok(entry.settings.clone());
@@ -472,6 +515,8 @@ impl Registry {
                     settings: settings.clone(),
                     policy: policy.clone(),
                     runner: None,
+                    generation: 0,
+                    host: CancellationToken::new(),
                 },
             );
         }
@@ -482,9 +527,24 @@ impl Registry {
                 settings: settings.clone(),
                 policy,
                 runner,
+                generation: next_generation(),
+                host: CancellationToken::new(),
             },
         );
         Ok(settings)
+    }
+    /// Cancelled when the session's execution environment changes.
+    pub fn host_cancel(&self, id: &str) -> Option<CancellationToken> {
+        self.entries.lock().unwrap().get(id).map(|e| e.host.clone())
+    }
+    /// The generation of the runner serving `id`, if it has one.
+    pub fn generation(&self, id: &str) -> Option<u64> {
+        self.entries
+            .lock()
+            .unwrap()
+            .get(id)
+            .filter(|e| e.runner.is_some())
+            .map(|e| e.generation)
     }
     pub fn enabled(&self, id: &str) -> bool {
         self.entries

@@ -141,7 +141,7 @@ pub fn target(path: &Path) -> Result<PathBuf, OperationError> {
 }
 
 fn current(path: &Path) -> Result<Option<Vec<u8>>, OperationError> {
-    match std::fs::read(path) {
+    match files::read_regular(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(failure(format!("Cannot read {}: {e}", path.display()))),
@@ -268,8 +268,10 @@ fn unified_diff(path: &Path, before: &str, after: &str) -> String {
     if before == after {
         return String::new();
     }
-    let old_lines: Vec<&str> = before.lines().collect();
-    let new_lines: Vec<&str> = after.lines().collect();
+    // Lines keep their terminators, so a changed line ending or final newline
+    // is a changed line, shown with the standard missing-newline marker.
+    let old_lines: Vec<&str> = before.split_inclusive('\n').collect();
+    let new_lines: Vec<&str> = after.split_inclusive('\n').collect();
 
     let mut prefix = 0;
     while prefix < old_lines.len()
@@ -314,8 +316,19 @@ fn unified_diff(path: &Path, before: &str, after: &str) -> String {
     }
 
     const CONTEXT: usize = 3;
+    fn line(out: &mut String, marker: char, text: &str) {
+        out.push(marker);
+        out.push_str(text.strip_suffix('\n').unwrap_or(text));
+        out.push('\n');
+        if !text.ends_with('\n') {
+            out.push_str("\\ No newline at end of file\n");
+        }
+    }
     let mut out = format!("--- a/{0}\n+++ b/{0}\n", path.display());
     let mut group_start = 0;
+    // Hunks are emitted in order, so line positions advance with them
+    // instead of being recounted from the start for every hunk.
+    let (mut scanned, mut old_pos, mut new_pos) = (0usize, 0usize, 0usize);
     while group_start < change_indices.len() {
         let mut group_end = group_start;
         while group_end + 1 < change_indices.len()
@@ -326,9 +339,7 @@ fn unified_diff(path: &Path, before: &str, after: &str) -> String {
         let start = change_indices[group_start].saturating_sub(CONTEXT);
         let end = (change_indices[group_end] + CONTEXT + 1).min(ops.len());
 
-        let mut old_pos = 0usize;
-        let mut new_pos = 0usize;
-        for op in &ops[..start] {
+        for op in &ops[scanned..start] {
             match op {
                 DiffOp::Equal(_) => {
                     old_pos += 1;
@@ -338,6 +349,7 @@ fn unified_diff(path: &Path, before: &str, after: &str) -> String {
                 DiffOp::Insert(_) => new_pos += 1,
             }
         }
+        scanned = start;
         let mut old_count = 0usize;
         let mut new_count = 0usize;
         for op in &ops[start..end] {
@@ -357,21 +369,9 @@ fn unified_diff(path: &Path, before: &str, after: &str) -> String {
         ));
         for op in &ops[start..end] {
             match *op {
-                DiffOp::Equal(o) => {
-                    out.push(' ');
-                    out.push_str(old_lines[o]);
-                    out.push('\n');
-                }
-                DiffOp::Delete(o) => {
-                    out.push('-');
-                    out.push_str(old_lines[o]);
-                    out.push('\n');
-                }
-                DiffOp::Insert(n) => {
-                    out.push('+');
-                    out.push_str(new_lines[n]);
-                    out.push('\n');
-                }
+                DiffOp::Equal(o) => line(&mut out, ' ', old_lines[o]),
+                DiffOp::Delete(o) => line(&mut out, '-', old_lines[o]),
+                DiffOp::Insert(n) => line(&mut out, '+', new_lines[n]),
             }
         }
         group_start = group_end + 1;
@@ -864,6 +864,31 @@ pub async fn coordinate_commit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diffs_show_final_newlines_and_number_every_hunk() {
+        let added = unified_diff(Path::new("a.txt"), "one\ntwo", "one\ntwo\n");
+        assert!(
+            added.contains("-two\n\\ No newline at end of file\n+two\n"),
+            "{added}"
+        );
+        let before: String = (0..100).map(|n| format!("l{n}\n")).collect();
+        let after: String = (0..100)
+            .map(|n| {
+                if n % 40 == 10 {
+                    format!("x{n}\n")
+                } else {
+                    format!("l{n}\n")
+                }
+            })
+            .collect();
+        let diff = unified_diff(Path::new("a.txt"), &before, &after);
+        let headers: Vec<_> = diff.lines().filter(|l| l.starts_with("@@")).collect();
+        assert_eq!(
+            headers,
+            ["@@ -8,7 +8,7 @@", "@@ -48,7 +48,7 @@", "@@ -88,7 +88,7 @@"]
+        );
+    }
     fn plan(changes: Value) -> Plan {
         Plan {
             changes: serde_json::from_value(changes).unwrap(),

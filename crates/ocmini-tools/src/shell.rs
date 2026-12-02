@@ -498,7 +498,9 @@ pub async fn stop_background(
                         input.pid
                     ))
                 })?;
-            let already_exited = job.exit.is_some();
+            // A worker the shell started can outlive the shell itself: the
+            // job is over only when its whole process group is.
+            let already_exited = job.exit.is_some() && !group_running(job.pid);
             if !already_exited {
                 // Send SIGTERM to the entire process group while holding the lock
                 // so the reaper cannot race to mark the leader exited first.
@@ -751,7 +753,7 @@ use crate::process_group::kill_group;
 fn stop_matching_jobs(keep: impl Fn(&BackgroundJob) -> bool) {
     let mut jobs = lock_background();
     for job in jobs.iter() {
-        if !keep(job) && job.exit.is_none() {
+        if !keep(job) && (job.exit.is_none() || group_running(job.pid)) {
             kill_group(job.pid);
         }
     }
@@ -773,7 +775,9 @@ pub fn running_jobs(session: &str) -> usize {
             .lock()
             .map(|jobs| {
                 jobs.iter()
-                    .filter(|job| job.session == session && job.exit.is_none())
+                    .filter(|job| {
+                        job.session == session && (job.exit.is_none() || group_running(job.pid))
+                    })
                     .count()
             })
             .unwrap_or(0)
@@ -1452,6 +1456,51 @@ mod tests {
         .await
         .unwrap();
         cancel_background_jobs("grandchild_owner");
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn cleanup_stops_workers_that_outlive_their_shell() {
+        let root = tempfile::tempdir().unwrap();
+        let launch = shell_background(
+            "sleep 30 & exit 0",
+            root.path(),
+            "orphan_owner",
+            root.path(),
+        )
+        .await
+        .unwrap();
+        let pid = launch.metadata["pid"].as_u64().unwrap() as u32;
+        let id = launch.metadata["jobID"].as_str().unwrap().to_owned();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let page = read_background(
+                    "orphan_owner",
+                    &BackgroundReadInput {
+                        job_id: id.clone(),
+                        offset: 0,
+                        limit: None,
+                    },
+                )
+                .unwrap();
+                if page.metadata["status"] == "exited" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(group_running(pid), "the worker outlives its shell");
+        assert_eq!(running_jobs("orphan_owner"), 1);
+        cancel_background_jobs("orphan_owner");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while group_running(pid) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cleanup must stop the surviving worker");
     }
 
     #[test]

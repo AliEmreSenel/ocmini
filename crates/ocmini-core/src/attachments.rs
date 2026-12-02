@@ -21,7 +21,8 @@ pub fn from_file(path: &Path) -> Result<Attachment, String> {
     let path = path
         .canonicalize()
         .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
-    let mut file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+    let mut file = crate::tools::files::open_regular(&path)
+        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
     if file.metadata().map_err(|e| e.to_string())?.len() > MAX_BYTES {
         return Err("Attachment exceeds 20 MiB".into());
     }
@@ -109,7 +110,7 @@ fn snapshot_file(part: &mut Value) -> Result<(), String> {
         .map_err(|e| format!("Invalid file URL: {e}"))?
         .to_file_path()
         .map_err(|_| "Invalid local file URL")?;
-    let file = std::fs::File::open(&path)
+    let file = crate::tools::files::open_regular(&path)
         .map_err(|e| format!("Cannot read attachment {}: {e}", path.display()))?;
     let len = file.metadata().map_err(|e| e.to_string())?.len();
     if len > MAX_BYTES {

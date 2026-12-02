@@ -262,8 +262,14 @@ pub async fn run(
                         is_match,
                     )
                 };
+                // The offset counts matches, as documented. Context lines are
+                // shown with the next included match; a full page keeps its
+                // matches and drops context, so pages advance by whole matches
+                // and never repeat one.
                 if skipped < offset {
-                    skipped += 1;
+                    if is_match {
+                        skipped += 1;
+                    }
                     continue;
                 }
                 if lines.len() == MAX_RESULTS {
@@ -333,14 +339,20 @@ pub async fn run(
             errors
         }));
     }
+    // `stopped` means a match did not fit: only then is there a next page.
+    // Context dropped to make room for matches is not paged.
     if truncated {
         if glob {
             output.push_str("\n[Results truncated at 100; narrow the path or pattern]\n");
-        } else {
+        } else if stopped {
             output.push_str(&format!(
                 "\n[Results truncated at 100; narrow the path or pattern, or pass offset {}]\n",
-                offset + count
+                offset + matches
             ));
+        } else {
+            output.push_str(
+                "\n[Results truncated at 100; context lines were omitted, narrow the path, pattern or context]\n",
+            );
         }
     }
     if !errors.is_empty() {
@@ -349,8 +361,8 @@ pub async fn run(
     let mut metadata = json!({"matches":matches,"count":count,"truncated":truncated,"path":base,"partial":!errors.is_empty()});
     if !glob {
         metadata["offset"] = json!(offset);
-        if truncated {
-            metadata["nextOffset"] = json!(offset + count);
+        if stopped {
+            metadata["nextOffset"] = json!(offset + matches);
         }
     }
     Ok(ToolOutput {
@@ -632,6 +644,37 @@ mod tests {
         assert_eq!(result.metadata["truncated"], true);
         assert!(result.output.contains(":201:needle"));
         assert!(result.output.contains("Results truncated at 100"));
+    }
+
+    #[tokio::test]
+    async fn context_pages_advance_by_whole_matches() {
+        let directory = Directory::new();
+        let mut content = String::new();
+        for n in 0..150 {
+            content.push_str(&format!("needle {n}\nfiller\n"));
+        }
+        std::fs::write(directory.0.path().join("many.txt"), content).unwrap();
+        let mut seen = Vec::new();
+        let mut offset = 0;
+        loop {
+            let page = run(
+                directory.dir(),
+                "grep",
+                &json!({"pattern":"needle", "context":1, "offset":offset}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            for line in page.output.lines().filter(|l| l.contains(":needle ")) {
+                seen.push(line.rsplit_once("needle ").unwrap().1.to_owned());
+            }
+            match page.metadata["nextOffset"].as_u64() {
+                Some(next) => offset = next,
+                None => break,
+            }
+        }
+        let expected: Vec<String> = (0..150).map(|n| n.to_string()).collect();
+        assert_eq!(seen, expected, "every match exactly once, in order");
     }
 
     #[tokio::test]

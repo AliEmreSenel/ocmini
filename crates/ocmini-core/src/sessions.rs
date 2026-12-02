@@ -252,7 +252,17 @@ pub async fn sandbox_state(app: &App, session: &Session) -> Result<Value, Operat
             .unwrap_or(Value::Null);
         value["root"] = json!(session.parent_id.is_none());
         value["rootID"] = json!(root.id);
-        value["busy"] = json!(app.store.is_busy(&root.id)?);
+        // A restart interrupts every session in the tree, so any busy one
+        // warrants the warning.
+        let mut tree = vec![root.id.clone()];
+        let mut at = 0;
+        let mut busy = false;
+        while at < tree.len() && !busy {
+            busy = app.store.is_busy(&tree[at])?;
+            tree.extend(app.store.children(&tree[at])?.into_iter().map(|c| c.id));
+            at += 1;
+        }
+        value["busy"] = json!(busy);
         value["rules"] = json!([]);
         value["summaries"] = json!([]);
         value["effective"] = value["default"].clone();
@@ -310,14 +320,16 @@ fn disabled_sandbox(app: &App, session: &Session) -> Result<Value, OperationErro
             "Sandbox startup refused: this binary was built without the sandbox feature",
         )
     };
+    // The full build keeps a session's switchable rules while its sandbox is
+    // off; they stay saved for a build that can apply them.
     let is_off = |value: &Value| {
-        value.as_object().is_some_and(|o| o.len() == 2)
-            && value["preset"].as_str().is_some_and(|s| {
-                !s.is_empty()
-                    && s.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            })
-            && value["config"] == json!({"off":true})
+        value.as_object().is_some_and(|o| {
+            o.len() == 2 || (o.len() == 3 && o.get("rules").is_some_and(Value::is_array))
+        }) && value["preset"].as_str().is_some_and(|s| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        }) && value["config"] == json!({"off":true})
     };
     let mut parent = session.parent_id.clone();
     let mut inherited = None;

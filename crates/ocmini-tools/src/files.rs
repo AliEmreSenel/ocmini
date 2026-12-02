@@ -507,6 +507,36 @@ pub fn media_type(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// Opens `path` for reading only if it is a regular file. The descriptor's
+/// own type is checked, and on Unix the open does not wait for a writer, so a
+/// FIFO or device at the path fails at once instead of blocking a read that
+/// never ends.
+pub fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+/// The whole contents of a regular file; see [`open_regular`].
+pub fn read_regular(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut file = open_regular(path)?;
+    let mut bytes = Vec::with_capacity(file.metadata().map_or(0, |m| m.len() as usize));
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 pub fn text_file(path: &Path) -> Result<String, OperationError> {
     let metadata = std::fs::metadata(path)
         .map_err(|e| failure(format!("Cannot read {}: {e}", path.display())))?;
@@ -680,6 +710,21 @@ fn output(text: String, path: &Path, metadata: Value) -> Result<ToolOutput, Oper
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn special_files_fail_before_any_read() {
+        let root = tempfile::tempdir().unwrap();
+        let fifo = root.path().join("pipe");
+        let name = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        // Without a writer, a blocking open or read would never return.
+        let error = read_regular(&fifo).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(read_regular(std::path::Path::new("/dev/zero")).is_err());
+        std::fs::write(root.path().join("plain"), "text").unwrap();
+        assert_eq!(read_regular(&root.path().join("plain")).unwrap(), b"text");
+    }
     struct Directory(tempfile::TempDir);
     impl Directory {
         fn new() -> Self {

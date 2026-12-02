@@ -27,6 +27,29 @@ fn model(m: Model) -> ModelRef {
         model_id: m.model_id,
     }
 }
+/// File handles returned to tools say which backend created them: local
+/// plans keep the host's own numbers, and a runner's handle carries a marker
+/// and the runner's generation above its own number.
+mod file_handle {
+    pub const REMOTE: u64 = 1 << 62;
+    const SHIFT: u32 = 40;
+    const RAW: u64 = (1 << SHIFT) - 1;
+    const GENERATION: u64 = (1 << (62 - SHIFT)) - 1;
+    pub fn generation_bits(generation: u64) -> u64 {
+        generation & GENERATION
+    }
+    pub fn generation_of(handle: u64) -> u64 {
+        (handle >> SHIFT) & GENERATION
+    }
+    #[cfg_attr(not(feature = "sandbox"), allow(dead_code))]
+    pub fn raw(handle: u64) -> u64 {
+        handle & RAW
+    }
+    #[cfg_attr(not(feature = "sandbox"), allow(dead_code))]
+    pub fn remote(raw: u64, generation: u64) -> u64 {
+        REMOTE | (generation_bits(generation) << SHIFT) | (raw & RAW)
+    }
+}
 #[async_trait::async_trait]
 impl Host for App {
     type Engine = Arc<dyn EngineApi>;
@@ -342,9 +365,20 @@ impl Host for App {
         Ok(crate::mcp::tool_output(server, tool, &result))
     }
     fn release_file(&self, session: &str, handle: u64) {
+        // A handle is released by the backend that created it, whatever the
+        // session's sandbox mode is now.
+        if handle & file_handle::REMOTE == 0 {
+            self.effects.discard(session, handle);
+            return;
+        }
         self.effects.release_remote(session, handle);
         #[cfg(feature = "sandbox")]
-        if self.sandbox.enabled(session) {
+        if self
+            .sandbox
+            .generation(session)
+            .map(file_handle::generation_bits)
+            == Some(file_handle::generation_of(handle))
+        {
             let registry = self.sandbox.clone();
             let session = session.to_owned();
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
@@ -353,15 +387,13 @@ impl Host for App {
                         .request(
                             &session,
                             "discard",
-                            json!({"handle":handle}),
+                            json!({"handle":file_handle::raw(handle)}),
                             CancellationToken::new(),
                         )
                         .await;
                 });
             }
-            return;
         }
-        self.effects.discard(session, handle);
     }
     fn remote(&self, session: &str) -> bool {
         #[cfg(feature = "sandbox")]
@@ -383,25 +415,51 @@ impl Host for App {
         method: &str,
         args: Value,
     ) -> Result<ocmini_tools::effects::EffectResult, OperationError> {
+        let handle = args["handle"].as_u64().unwrap_or(0);
         #[cfg(feature = "sandbox")]
-        if self.sandbox.enabled(&ctx.session_id) {
+        let generation = self
+            .sandbox
+            .enabled(&ctx.session_id)
+            .then(|| self.sandbox.generation(&ctx.session_id).unwrap_or(0));
+        #[cfg(not(feature = "sandbox"))]
+        let generation: Option<u64> = None;
+        // A file change prepared in one execution environment never commits
+        // in another: the sandbox may have changed while it awaited approval.
+        if handle != 0 {
+            let bound =
+                (handle & file_handle::REMOTE != 0).then(|| file_handle::generation_of(handle));
+            if bound != generation.map(file_handle::generation_bits) {
+                return Err(OperationError::from(
+                    "The sandbox changed while this file change was pending; run the tool again",
+                ));
+            }
+        }
+        #[cfg(feature = "sandbox")]
+        if let Some(generation) = generation {
             let lease = self
                 .effects
                 .before_remote(&ctx.session_id, method, &args, &ctx.cancel)
                 .await?;
             let coordinate_args = json!({"name":args["name"],"handle":args["handle"]});
-            let value = self
+            let mut wire_args = args;
+            if handle != 0 {
+                wire_args["handle"] = json!(file_handle::raw(handle));
+            }
+            let mut value = self
                 .sandbox
                 .request_retained(
                     &ctx.session_id,
                     method,
-                    args,
+                    wire_args,
                     ctx.cancel.clone(),
                     lease,
                     Some(&ctx.dir),
                 )
                 .await
                 .map_err(OperationError::from)?;
+            if let Some(raw) = value["handle"].as_u64() {
+                value["handle"] = json!(file_handle::remote(raw, generation));
+            }
             if let Err(error) = self
                 .effects
                 .after_remote(
@@ -423,8 +481,29 @@ impl Host for App {
             }
             return ocmini_tools::effects::EffectResult::from_wire(method, value);
         }
+        // Work the host runs for the session stops when its execution
+        // environment changes, as a runner's work does.
+        #[cfg(feature = "sandbox")]
+        let (cancel, _watch) = match self.sandbox.host_cancel(&ctx.session_id) {
+            Some(environment) => {
+                let cancel = ctx.cancel.child_token();
+                let done = CancellationToken::new();
+                let (stop, finished) = (cancel.clone(), done.clone());
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = environment.cancelled() => stop.cancel(),
+                        _ = finished.cancelled() => {}
+                        _ = stop.cancelled() => {}
+                    }
+                });
+                (cancel, Some(done.drop_guard()))
+            }
+            None => (ctx.cancel.clone(), None),
+        };
+        #[cfg(not(feature = "sandbox"))]
+        let cancel = ctx.cancel.clone();
         self.effects
-            .dispatch(&ctx.dir, &ctx.session_id, method, args, ctx.cancel.clone())
+            .dispatch(&ctx.dir, &ctx.session_id, method, args, cancel)
             .await
     }
 }
