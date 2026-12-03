@@ -375,3 +375,113 @@ fn a_child_cannot_be_saved_after_its_parent_is_deleted() {
         .contains("Parent session not found"));
     deleting.unfence(ids);
 }
+
+#[test]
+fn a_fork_cannot_use_a_source_that_became_busy_or_was_deleted() {
+    let root = crate::test_tempdir().unwrap();
+    let path = root.path().join("history.db");
+    let forking = Store::from_backend(SqliteBackend::open(&path, "forking").unwrap());
+    let other = Store::from_backend(SqliteBackend::open(&path, "other").unwrap());
+    let source = Session::new("source", "/work");
+    forking.create_session(&source).unwrap();
+
+    // The fork retained this source before its hooks ran. A sibling may have
+    // started a turn or deleted the source before the copy starts.
+    other.claim(&source.id).unwrap();
+    assert!(matches!(
+        forking.try_fork(&source, None),
+        Err(error) if error.kind == crate::types::FailureKind::Busy
+    ));
+    other.release(&source.id);
+    let ids = std::slice::from_ref(&source.id);
+    other.fence(ids).unwrap();
+    assert!(other.delete_session_checked(&source.id, ids).unwrap());
+    other.unfence(ids);
+    assert!(matches!(
+        forking.try_fork(&source, None),
+        Err(error) if error.kind == crate::types::FailureKind::NotFound
+    ));
+    assert!(forking.list_sessions(None).unwrap().is_empty());
+
+    let mut replacement = Session::new("replacement", "/another");
+    replacement.id.clone_from(&source.id);
+    replacement.time.created = source.time.created + 1;
+    other.create_session(&replacement).unwrap();
+    assert!(matches!(
+        forking.try_fork(&source, None),
+        Err(error) if error.kind == crate::types::FailureKind::NotFound
+    ));
+    assert_eq!(forking.list_sessions(None).unwrap().len(), 1);
+}
+
+#[test]
+fn a_deleted_id_cannot_be_recreated_locally_until_its_fence_ends() {
+    let root = crate::test_tempdir().unwrap();
+    let path = root.path().join("history.db");
+    let deleting = Store::from_backend(SqliteBackend::open(&path, "deleting").unwrap());
+    let other = Store::from_backend(SqliteBackend::open(&path, "other").unwrap());
+    let session = Session::new("old", "/work");
+    deleting.create_session(&session).unwrap();
+    let ids = std::slice::from_ref(&session.id);
+    deleting.fence(ids).unwrap();
+    assert!(deleting.delete_session_checked(&session.id, ids).unwrap());
+
+    // Local runners, effects and jobs are stopped after the rows disappear.
+    let mut replacement = Session::new("new", "/another");
+    replacement.id.clone_from(&session.id);
+    assert!(deleting
+        .create_session(&replacement)
+        .unwrap_err()
+        .contains("being deleted"));
+    assert!(matches!(
+        other.claim(&session.id),
+        Err(error) if error.kind == crate::types::FailureKind::NotFound
+    ));
+    deleting.unfence(ids);
+    deleting.create_session(&replacement).unwrap();
+    deleting.claim(&replacement.id).unwrap();
+    deleting.release(&replacement.id);
+}
+
+#[test]
+fn aborting_undelivered_v2_input_does_not_add_it_to_history() {
+    let store = Store::open(Path::new(":memory:"), "test").unwrap();
+    let session = store.create_session_owned("test", "/work");
+    for (id, v2) in [("msg_hook", true), ("msg_pending", true), ("msg_v1", false)] {
+        let mut queued = message(&session, id, "user");
+        let mut request = PromptRequest {
+            message_id: Some(id.to_owned()),
+            ..Default::default()
+        };
+        if v2 {
+            let input = crate::v2::Input::default();
+            queued
+                .info
+                .extra
+                .insert("ocminiV2Input".into(), json!(input));
+            request.v2 = Some(input);
+        }
+        assert!(store.admit(&request, &queued).unwrap());
+    }
+    store
+        .settle_hook_turn(
+            "msg_hook",
+            &session.id,
+            &Err("Aborted".into()),
+            "cancelled",
+            false,
+            &[],
+        )
+        .unwrap();
+    store.cancel_pending(&session.id).unwrap();
+
+    let history = store.v2_page(&session.id, None, false, 10).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].1.info.id, "msg_v1");
+    assert_eq!(history[0].1.parts[0]["ignored"], true);
+    for id in ["msg_hook", "msg_pending"] {
+        let message = store.message(&session.id, id).unwrap().unwrap();
+        assert!(crate::v2::wire::message(&message).is_none());
+        assert_eq!(message.parts[0]["ignored"], true);
+    }
+}

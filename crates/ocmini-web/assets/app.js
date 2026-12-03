@@ -482,7 +482,12 @@
     } catch (error) { fail(error); }
   }
 
+  // Events arriving during an open are replayed on top of its snapshot.
+  let loading = null;
+  let openGeneration = 0;
   function clearSession() {
+    openGeneration++;
+    loading = null;
     stopWatching();
     state.sid = null;
     state.session = null;
@@ -498,9 +503,6 @@
     renderAll();
   }
 
-  // Events for a session arriving while its snapshot loads are replayed on top of
-  // it; otherwise the snapshot would erase anything that happened in between.
-  let loading = null;
   async function openSession(sid) {
     if (narrow()) $("#app").classList.remove("sidebar-open");
     showView("chat");
@@ -557,7 +559,7 @@
       if (loading === buffer) loading = null;
       for (const event of buffer.events) handle(event);
       scrollToBottom(true);
-      watchRemote(sid);
+      if (!stale()) watchRemote(sid);
     } catch (error) {
       if (loading === buffer) loading = null;
       if (stale()) return;
@@ -567,12 +569,13 @@
       } else fail(error);
     }
   }
-  let openGeneration = 0;
   async function loadOlder() {
-    if (!state.olderCursor || !state.sid) return;
+    if (!state.olderCursor || !state.sid || loading) return;
     const sid = state.sid;
-    const page = await api("GET", sessionPath(sid, "/message?" + q({ cursor: state.olderCursor, limit: 80 })));
-    if (sid !== state.sid) return;
+    const cursor = state.olderCursor;
+    const generation = openGeneration;
+    const page = await api("GET", sessionPath(sid, "/message?" + q({ cursor, limit: 80 })));
+    if (generation !== openGeneration || cursor !== state.olderCursor) return;
     const box = $("#transcript");
     const height = box.scrollHeight;
     const older = page.data.slice().reverse().filter((m) => !state.byId.has(m.id));
@@ -594,21 +597,27 @@
 
   async function ensureSession() {
     if (state.sid) return state.sid;
+    const generation = openGeneration;
     // Without a selection the server applies the directory's default agent.
     const body = { location: { directory: state.dir } };
     if (state.agentPick) body.agent = state.agentPick;
     if (state.selection) body.model = state.selection;
     if (state.sandboxPick) body.sandbox = state.sandboxPick;
     const created = await api("POST", "/api/session", body);
-    state.sid = created.data.id;
+    const sid = created.data.id;
+    reloadSessions();
+    // The prompt still belongs in the session it created. Leave any later
+    // project or session selection in view.
+    if (generation !== openGeneration || body.location.directory !== state.dir) return sid;
+    state.sid = sid;
     state.session = created.data;
     state.sandboxPick = "";
     state.agentPick = "";
-    loadSessionSandbox(state.sid);
-    history.replaceState(null, "", "#" + state.sid);
-    reloadSessions();
+    loadSessionSandbox(sid);
+    history.replaceState(null, "", "#" + sid);
     renderAll();
-    return state.sid;
+    watchRemote(sid);
+    return sid;
   }
 
   // ---------- catalogs ----------
@@ -686,22 +695,26 @@
   }
   async function selectModel() {
     const key = $("#model").value;
+    const sid = state.sid;
+    const generation = openGeneration;
+    const current = () => generation === openGeneration && sid === state.sid;
+    if (sid && state.session?.id !== sid) return;
     if (!key) {
       state.selection = null;
       store.remove("model");
-      if (state.sid) {
+      if (sid) {
         try {
           const def = await api("GET", "/api/model/default?" + located());
           if (def && def.data) {
             const selection = { providerID: def.data.providerID, id: def.data.id };
-            await api("POST", sessionPath(state.sid, "/model"), { model: selection });
-            if (state.session) state.session.model = selection;
+            await api("POST", sessionPath(sid, "/model"), { model: selection });
+            if (current()) state.session.model = selection;
           } else {
             toast("No default model configured", true);
           }
         } catch (error) { fail(error); }
       }
-      renderSelectors();
+      if (current()) renderSelectors();
       return;
     }
     const found = state.models.find((m) => modelKey(m) === key);
@@ -710,27 +723,30 @@
     const variant = $("#variant").value;
     if (variant && (found.variants || []).some((v) => v.id === variant)) selection.variant = variant;
     try {
-      if (state.sid) {
-        await api("POST", sessionPath(state.sid, "/model"), { model: selection });
-        if (state.session) state.session.model = selection;
-      }
+      if (sid) await api("POST", sessionPath(sid, "/model"), { model: selection });
+      if (!current()) return;
+      if (sid) state.session.model = selection;
       state.selection = selection;
       store.set("model", JSON.stringify(selection));
     } catch (error) { fail(error); }
-    renderSelectors();
+    if (current()) renderSelectors();
   }
   async function selectAgent() {
     const agent = $("#agent").value;
-    if (!state.sid) {
+    const sid = state.sid;
+    if (!sid) {
       state.agentPick = agent;
       return;
     }
+    if (state.session?.id !== sid) return;
+    const generation = openGeneration;
+    const current = () => generation === openGeneration && sid === state.sid;
     try {
-      await api("POST", sessionPath(state.sid, "/agent"), { agent });
-      if (state.session) state.session.agent = agent;
+      await api("POST", sessionPath(sid, "/agent"), { agent });
+      if (current()) state.session.agent = agent;
     } catch (error) {
       fail(error);
-      renderSelectors();
+      if (current()) renderSelectors();
     }
   }
 
@@ -1199,11 +1215,12 @@
   }
   // Checks keep running while the session is open, so work another process
   // starts later is noticed too; a failed check is retried.
-  async function watchRemote(sid) {
-    if (sid !== state.sid) return;
+  async function watchRemote(sid, generation = openGeneration) {
+    const current = () => sid === state.sid && generation === openGeneration;
+    if (!current()) return;
     clearTimeout(watchTimer);
     const again = (ms) => {
-      if (sid === state.sid) watchTimer = setTimeout(() => watchRemote(sid), ms);
+      if (current()) watchTimer = setTimeout(() => watchRemote(sid, generation), ms);
     };
     if (document.hidden) return again(5000);
     if (state.busy.has(sid)) {
@@ -1220,7 +1237,8 @@
     } catch {
       return again(5000);
     }
-    if (sid !== state.sid) return;
+    if (!current()) return;
+    if (state.busy.has(sid)) return again(5000);
     if (!(status.busy && !status.local)) {
       if (state.remote) {
         stopWatching();
@@ -1232,13 +1250,13 @@
       state.remote = true;
       renderStatus();
     } else {
-      await refreshHistory(sid).catch(() => {});
+      await refreshHistory(sid, current).catch(() => {});
     }
     again(2000);
   }
-  async function refreshHistory(sid) {
+  async function refreshHistory(sid, current) {
     const page = await api("GET", sessionPath(sid, "/message?order=desc&limit=80"));
-    if (sid !== state.sid) return;
+    if (!current() || state.busy.has(sid)) return;
     const signature = JSON.stringify(page.data);
     if (signature === watchSignature) return;
     watchSignature = signature;
@@ -1426,14 +1444,16 @@
     submitting = true;
     // Only what this submission sends is cleared when it is acknowledged;
     // a draft typed or files attached meanwhile stay.
+    const generation = openGeneration;
+    const delivery = $("#delivery").value;
+    const command = slash && state.commands.some((c) => c.name === slash[1]);
     const sentAttachments = state.attachments.slice();
     const sentSkills = state.selectedSkills.slice();
     try {
       const sid = await ensureSession();
-      const delivery = $("#delivery").value;
       if (slash && slash[1] === "compact") {
         await api("POST", sessionPath(sid, "/compact"), slash[2] ? { ocminiFocus: slash[2] } : {});
-      } else if (slash && state.commands.some((c) => c.name === slash[1])) {
+      } else if (command) {
         await api("POST", sessionPath(sid, "/command"), { name: slash[1], text: slash[2] || "", delivery });
       } else {
         // The ID makes a retry return the original receipt. A send whose
@@ -1457,25 +1477,27 @@
         state.selectedSkills = state.selectedSkills.filter((id) => !sentSkills.includes(id));
         renderAttachments();
       }
-      if (text.trim() && state.promptHistory[state.promptHistory.length - 1] !== text.trim()) {
-        state.promptHistory.push(text.trim());
-      }
-      state.historyIndex = -1;
-      state.historyDraft = "";
       if (input.value === text) {
         input.value = "";
         autosize();
         store.set("draft", "");
       }
-      stick = true;
-      renderPending();
-      scrollToBottom(true);
+      if (sid === state.sid) {
+        if (text.trim() && state.promptHistory[state.promptHistory.length - 1] !== text.trim()) {
+          state.promptHistory.push(text.trim());
+        }
+        state.historyIndex = -1;
+        state.historyDraft = "";
+        stick = true;
+        renderPending();
+        scrollToBottom(true);
+      }
     } catch (error) {
       fail(error);
     } finally {
       submitting = false;
       send.disabled = false;
-      input.focus();
+      if (generation === openGeneration) input.focus();
     }
   }
   async function cancelInput(id) {
@@ -1990,16 +2012,18 @@
       text = new TextDecoder("utf-8").decode(bytes);
       readonly = true;
     }
-    // The editor works in LF, as a textarea reports its value; a CRLF file is
-    // written back with CRLF. A file mixing both cannot round-trip.
-    const crlf = text.includes("\r\n");
-    const mixed = crlf && /(^|[^\r])\n/.test(text);
-    if (crlf) text = text.replace(/\r\n/g, "\n");
-    return { text, readonly, bom, crlf: crlf && !mixed, mixed, version: response.headers.get("x-ocmini-version") };
+    // Textareas report line breaks as LF. Keep a file's uniform line ending
+    // for saving, and flag files that would need their mixed endings normalized.
+    const firstEnding = text.match(/\r\n?|\n/)?.[0] || "\n";
+    const mixed = firstEnding === "\r\n" ? /\r(?!\n)|(^|[^\r])\n/.test(text)
+      : firstEnding === "\r" ? text.includes("\n") : text.includes("\r");
+    const lineEnding = mixed ? "\n" : firstEnding;
+    if (text.includes("\r")) text = text.replace(/\r\n?/g, "\n");
+    return { text, readonly, bom, lineEnding, mixed, version: response.headers.get("x-ocmini-version") };
   }
   // The bytes a save writes for the editor's text.
   function encodeText(file, text) {
-    return (file.bom ? "\uFEFF" : "") + (file.crlf ? text.replace(/\n/g, "\r\n") : text);
+    return (file.bom ? "\uFEFF" : "") + (file.lineEnding === "\n" ? text : text.replace(/\n/g, file.lineEnding));
   }
   const opening = new Map();
   async function openFile(path, quiet = false) {
@@ -2017,7 +2041,7 @@
         file = state.files.find((f) => f.path === path);
         if (!file) {
           file = { path, name: basename(path), text: loaded.text, saved: loaded.text, version: loaded.version,
-            diskVersion: loaded.version, readonly: loaded.readonly, bom: loaded.bom, crlf: loaded.crlf, mixed: loaded.mixed,
+            diskVersion: loaded.version, readonly: loaded.readonly, bom: loaded.bom, lineEnding: loaded.lineEnding, mixed: loaded.mixed,
             dirty: false, scroll: [0, 0], cursor: [0, 0] };
           if (loaded.readonly) toast(basename(path) + " is not valid UTF-8; opened read-only", true);
           state.files.push(file);
@@ -2170,7 +2194,7 @@
     if (!file || file.readonly) return;
     if (file === state.active) stash();
     const content = captured === undefined ? file.text : captured;
-    if (file.mixed && !force && !confirm(file.name + " mixes CRLF and LF line endings. Saving writes LF line endings throughout.")) return;
+    if (file.mixed && !force && !confirm(file.name + " mixes line endings. Saving writes LF line endings throughout.")) return;
     const body = { path: file.path, content: encodeText(file, content) };
     if (!force) {
       // A deleted file is recreated only if nothing else recreated it meanwhile.
@@ -2210,7 +2234,7 @@
       diskVersion: loaded.version,
       readonly: loaded.readonly,
       bom: loaded.bom,
-      crlf: loaded.crlf,
+      lineEnding: loaded.lineEnding,
       mixed: loaded.mixed,
       dirty: false,
       missing: false,
@@ -2731,7 +2755,7 @@
     "compaction.prune": "Prune old tool output",
   };
   const BOOLEAN_SETTINGS = new Set(["sandbox.restart_warning", "compaction.auto", "compaction.prune"]);
-  async function openSettings(scope = store.get("settingsScope") || "project", initialData = null) {
+  async function openSettings(scope = store.get("settingsScope") || "project", initialData = null, filename = null) {
     let data = initialData;
     if (!data) {
       try {
@@ -2739,7 +2763,9 @@
       } catch (error) { return fail(error); }
     }
     store.set("settingsScope", scope);
-    const file = data.files[scope];
+    const primary = data.files[scope];
+    const earlier = primary.earlier;
+    const file = earlier && filename === basename(earlier.path) ? earlier : primary;
     const values = file.values || {};
     const effective = data.effective || {};
     const sandbox = data.sandbox || {};
@@ -2748,9 +2774,10 @@
     const boolOptions = () => [h("option", { value: "", text: "Not set" }), h("option", { value: "true", text: "On" }), h("option", { value: "false", text: "Off" })];
     const controls = {};
     const initial = {};
-    // Fields a commented opencode.jsonc decides are edited in that file.
     const locked = new Set(file.locked || []);
+    const inherited = new Set(file.inherited || []);
     const field = (key, options, hint) => {
+      if (inherited.has(key)) options[0].textContent = "Use " + basename(earlier.path);
       const select = h("select", { id: "set-" + key.replace(".", "-"), disabled: !file.editable || locked.has(key) }, ...options);
       const raw = values[key];
       const value = raw == null ? "" : typeof raw === "object" ? (raw.preset || "") : String(raw);
@@ -2760,12 +2787,15 @@
       initial[key] = select.value;
       return h("div", { class: "field" }, h("label", { for: select.id, text: SETTING_LABELS[key] }), select,
         hint ? h("div", { class: "hint", text: hint }) : null,
-        locked.has(key) ? h("div", { class: "hint", text: "Set in " + file.lockedBy + "; edit it there to keep its comments." }) : null);
+        locked.has(key) ? h("div", { class: "hint", text: "Set in " + file.lockedBy }) : null);
     };
     const eff = (v) => (v === "" || v == null ? "none" : String(v));
     const scopeButtons = h("div", { class: "row scope" }, ...["project", "global"].map((name) =>
       h("button", { type: "button", class: name === scope ? "active" : "", text: name === "project" ? "This project" : "Global",
         onclick: () => openSettings(name) })));
+    const fileButtons = earlier ? h("div", { class: "row scope" }, ...[earlier, primary].map((choice) =>
+      h("button", { type: "button", class: choice === file ? "active" : "", text: basename(choice.path),
+        onclick: () => openSettings(scope, data, basename(choice.path)) }))) : null;
     const save = async () => {
       const set = {};
       for (const [key, select] of Object.entries(controls)) {
@@ -2775,13 +2805,15 @@
       }
       if (!Object.keys(set).length) return toast("No changes to save");
       try {
-        const updated = await api("PATCH", "/web/api/config", { scope, directory: state.dir, set });
+        const name = basename(file.path);
+        const updated = await api("PATCH", "/web/api/config", { scope, directory: data.directory, file: name, set });
         toast("Settings saved");
+        if (state.dir !== data.directory) return;
         if (updated && updated.sandbox) {
           state.sandboxChoices = updated.sandbox;
           renderSandbox();
         }
-        openSettings(scope, updated);
+        openSettings(scope, updated, name);
       } catch (error) { fail(error); }
     };
     const openConfig = async () => {
@@ -2795,8 +2827,9 @@
     };
     modal("Settings", h("div", {},
       scopeButtons,
+      fileButtons,
       h("p", { class: "note" }, "Saved in ", h("code", { text: file.path }), file.exists ? "" : " (created on save)", ". ",
-        scope === "project" ? "Project settings override global ones for " + state.dir + "." : "Global settings apply to every project."),
+        scope === "project" ? "Project settings override global ones for " + data.directory + "." : "Global settings apply to every project."),
       data.error ? h("div", { class: "error", text: "Current configuration error: " + data.error }) : null,
       file.editable ? null : h("div", { class: "error", text: "This file uses JSONC comments or is not plain JSON; edit it directly to keep its formatting." }),
       field("model", modelOptions(), "In effect: " + eff(effective.model)),

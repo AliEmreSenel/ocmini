@@ -137,6 +137,7 @@ impl SqliteBackend {
             tx.execute("INSERT INTO hook_turn(message_id,session_id,state,result,reason,started) VALUES(?1,?2,'finalizing',?3,?4,?5) ON CONFLICT(message_id) DO UPDATE SET state='finalizing',result=excluded.result,reason=excluded.reason,started=excluded.started",params![mid,sid,result.to_string(),reason,started])?;
             if !started {
                 tx.execute("UPDATE part SET json=json_set(json,'$.ignored',json('true')) WHERE message_id=?1",params![mid])?;
+                tx.execute("UPDATE message SET json=json_set(json,'$.ocminiV2Cancelled',json('true')) WHERE id=?1 AND json_type(json,'$.ocminiV2Input')='object'", params![mid])?;
             }
             tx.execute("DELETE FROM inbox WHERE message_id=?1", params![mid])
                 ?;

@@ -285,6 +285,33 @@ async fn settings_edit_project_configuration_and_reject_invalid_results() {
     assert_eq!(saved["sandbox"]["default"], "read-only", "{saved}");
     let written: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(written["sandbox"], json!({"preset":"read-only"}));
+
+    // When both files are plain JSON, settings from the earlier file are
+    // visible and editable there, except when the later file overrides them.
+    let overlay = r#"{"model":"mock/test-model"}"#;
+    std::fs::write(&jsonc, overlay).unwrap();
+    let edit_earlier = |set: Value| {
+        server
+            .client
+            .patch(format!("{}/web/api/config", server.url))
+            .json(&json!({"scope":"project","directory":server.directory,"file":"opencode.json","set":set}))
+            .send()
+    };
+    let saved = json_of(
+        edit_earlier(json!({"compaction.auto":null})).await.unwrap(),
+        200,
+    )
+    .await;
+    assert_eq!(saved["effective"]["compaction"]["auto"], true);
+    assert_eq!(
+        saved["files"]["project"]["earlier"]["locked"],
+        json!(["model"])
+    );
+    assert_eq!(
+        edit_earlier(json!({"model":null})).await.unwrap().status(),
+        409
+    );
+    assert_eq!(std::fs::read_to_string(&jsonc).unwrap(), overlay);
 }
 
 #[tokio::test]

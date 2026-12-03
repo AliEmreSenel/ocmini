@@ -244,6 +244,7 @@ pub async fn run<A: Host>(ctx: &ToolCtx<A>, plan: &Plan) -> Result<ToolOutput, O
     ctx.app.emit("task.started",&context,json!({"parentSessionID":ctx.session_id,"childSessionID":child.id,"agent":input.subagent_type,"model":plan.model}));
     if input.background {
         guard.armed = false;
+        let new_child = input.task_id.is_none();
         let (app, engine, parent, parent_message, child_id, description) = (
             ctx.app.clone(),
             ctx.engine.clone(),
@@ -253,7 +254,11 @@ pub async fn run<A: Host>(ctx: &ToolCtx<A>, plan: &Plan) -> Result<ToolOutput, O
             input.description.clone(),
         );
         tokio::spawn(async move {
-            if let Ok(result) = done.await {
+            let result = done.await;
+            if new_child && !matches!(&result, Ok(Ok(_))) {
+                app.abort(&engine, &child_id);
+            }
+            if let Ok(result) = result {
                 app.deliver(
                     engine,
                     parent,

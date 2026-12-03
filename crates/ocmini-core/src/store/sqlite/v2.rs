@@ -2,18 +2,7 @@ use super::*;
 
 impl SqliteBackend {
     pub fn v2_state(&self, sid: &str) -> Result<Value, OperationError> {
-        self.with_read(|c| {
-            let raw: Option<String> = c
-                .query_row(
-                    "SELECT json FROM v2_state WHERE session_id=?1",
-                    [sid],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            raw.map(|raw| serde_json::from_str(&raw).map_err(data_error))
-                .transpose()
-                .map(|v| v.unwrap_or_else(|| json!({})))
-        })
+        self.with_read(|c| read_state(c, sid))
     }
     pub fn v2_enabled(&self, sid: &str) -> Result<bool, OperationError> {
         self.with_read(|c| {
@@ -374,22 +363,25 @@ pub(super) fn update_state(
     sid: &str,
     patch: &Value,
 ) -> Result<Value, OperationError> {
-    let raw: Option<String> = tx
+    let mut state = read_state(tx, sid)?;
+    for (key, value) in patch.as_object().ok_or("Invalid session state")? {
+        state[key] = value.clone();
+    }
+    if tx.execute("INSERT INTO v2_state(session_id,json) SELECT ?1,?2 FROM session WHERE id=?1 ON CONFLICT(session_id) DO UPDATE SET json=excluded.json",params![sid,state.to_string()])? == 0 { return Err(OperationError::not_found("Session not found")); }
+    Ok(state)
+}
+
+pub(super) fn read_state(connection: &Connection, sid: &str) -> Result<Value, OperationError> {
+    let raw: Option<String> = connection
         .query_row(
             "SELECT json FROM v2_state WHERE session_id=?1",
             [sid],
             |r| r.get(0),
         )
         .optional()?;
-    let mut state: Value = raw
-        .map(|raw| serde_json::from_str(&raw).map_err(data_error))
-        .transpose()?
-        .unwrap_or_else(|| json!({}));
-    for (key, value) in patch.as_object().ok_or("Invalid session state")? {
-        state[key] = value.clone();
-    }
-    if tx.execute("INSERT INTO v2_state(session_id,json) SELECT ?1,?2 FROM session WHERE id=?1 ON CONFLICT(session_id) DO UPDATE SET json=excluded.json",params![sid,state.to_string()])? == 0 { return Err(OperationError::not_found("Session not found")); }
-    Ok(state)
+    raw.map(|raw| serde_json::from_str(&raw).map_err(data_error))
+        .transpose()
+        .map(|v| v.unwrap_or_else(|| json!({})))
 }
 
 #[cfg(test)]

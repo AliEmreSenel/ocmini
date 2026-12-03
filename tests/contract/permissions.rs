@@ -55,22 +55,45 @@ async fn child_provider_failures_reach_the_parent_tool_and_task_event() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_failed_new_subagent_stops_the_background_jobs_it_started() {
+    assert_failed_new_subagent_stops_jobs(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_new_background_subagent_stops_the_background_jobs_it_started() {
+    assert_failed_new_subagent_stops_jobs(true).await;
+}
+
+#[cfg(unix)]
+async fn assert_failed_new_subagent_stops_jobs(background: bool) {
     let provider = Provider::start(vec![
         tool_script(
             "task",
-            json!({"description":"Child job check","prompt":"Child work","subagent_type":"general"}),
+            json!({"description":"Child job check","prompt":"Child work","subagent_type":"general","model":"child/test-model","background":background}),
             "call_job_child",
         ),
+        text_script("Parent handled the failure", ""),
+        text_script("Parent handled the failure", ""),
+    ])
+    .await;
+    let child_provider = Provider::start(vec![
         tool_script(
             "bash",
             json!({"command":"exec sleep 30","background":true}),
             "child_job",
         ),
         Script::http_status_body(400, "CHILD_FAILURE_SENTINEL"),
-        text_script("Parent handled the failure", ""),
     ])
     .await;
-    let server = TestServer::start(&provider, json!({})).await;
+    let mock = |base_url: &str| {
+        json!({"npm":"@ai-sdk/openai-compatible","options":{"baseURL":base_url},
+            "models":{"test-model":{"limit":{"context":32000,"output":2048}}}})
+    };
+    let server = TestServer::start(
+        &provider,
+        json!({"provider":{"mock":mock(&provider.url),"child":mock(&child_provider.url)}}),
+    )
+    .await;
     let sid = server.session(allow()).await;
     let mut events = server.events().await;
     server

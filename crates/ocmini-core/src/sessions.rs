@@ -665,26 +665,13 @@ async fn fork_inner(
     }
     fields.extra.clear();
     apply_public_fields(&mut fields, &input, true)?;
-    if app.store.is_busy(&source.id)? {
-        return Err(OperationError::busy("Session is busy"));
-    }
     // A v2 fork inherits the source's selections and instructions and records
     // where it was cut, taken from the same snapshot as the copied history.
-    let v2_base = if v2 {
-        let mut state = app.store.v2_state(&source.id)?;
-        if let Some(state) = state.as_object_mut() {
-            for key in ["revert", "outcome", "busy", "idle", "fork"] {
-                state.remove(key);
-            }
-        }
-        Some(state)
-    } else {
-        None
-    };
     let source_id = source.id.clone();
     let session = app.store.try_fork_with(
         source,
         boundary,
+        v2,
         |session| {
             session.title = fields.title;
             session.sandbox = fields.sandbox;
@@ -694,10 +681,15 @@ async fn fork_inner(
                 session.tokens = crate::types::Tokens::default();
             }
         },
-        |history| {
-            let Some(mut state) = v2_base else {
+        |source_state, history| {
+            let Some(mut state) = source_state else {
                 return Ok(None);
             };
+            if let Some(state) = state.as_object_mut() {
+                for key in ["revert", "outcome", "busy", "idle", "fork"] {
+                    state.remove(key);
+                }
+            }
             let cut = match boundary {
                 Some(id) => Some(json!({"type":"before","messageID":id})),
                 None => history
@@ -801,8 +793,9 @@ where
     // work cancels its queue, so the delete must not be refused afterwards
     // because another instance claimed part of the tree meanwhile.
     app.store.fence(&id_list)?;
-    // The fence ends however this call ends, including when the request
-    // that started it is dropped while local work stops.
+    // Keep the fence through runtime cleanup so a recreated ID cannot start
+    // using resources being removed. It also ends if the request is dropped
+    // while local work stops.
     struct Unfence<'a>(&'a Store, &'a [String]);
     impl Drop for Unfence<'_> {
         fn drop(&mut self) {
@@ -857,7 +850,6 @@ where
         Ok(v2_events)
     }
     .await;
-    drop(_fence);
     let v2_events = settled?;
     for (session, frame) in sessions.iter().zip(v2_events) {
         if let Some(frame) = frame {

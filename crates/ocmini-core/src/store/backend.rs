@@ -133,14 +133,14 @@ shared {
         })?.ok_or_else(|| OperationError::not_found("Session not found")).map(|_| ())
     }
     fn try_fork(&self, source: &Session, up_to: Option<&str>) -> Result<Session, OperationError> {
-        self.try_fork_with(source, up_to, |_| {}, |_| Ok(None))
+        self.try_fork_with(source, up_to, false, |_| {}, |_, _| Ok(None))
     }
     // Copies settled history and commits the fork's own fields and v2 state
     // in the same transaction, so a failed fork leaves nothing behind.
     // `v2_state` sees the source history that is being copied.
-    fn try_fork_with(&self, source: &Session, up_to: Option<&str>, apply: impl FnOnce(&mut Session), v2_state: impl FnOnce(&[MessageWithParts]) -> Result<Option<Value>, OperationError>) -> Result<Session, OperationError> {
-        self.fork_history(source, up_to, |history| {
-            let state = v2_state(&history)?;
+    fn try_fork_with(&self, source: &Session, up_to: Option<&str>, inherit_v2: bool, apply: impl FnOnce(&mut Session), v2_state: impl FnOnce(Option<Value>, &[MessageWithParts]) -> Result<Option<Value>, OperationError>) -> Result<Session, OperationError> {
+        self.fork_history(source, up_to, inherit_v2, |history, source_state| {
+            let state = v2_state(source_state, &history)?;
             let mut prepared = shared::prepare_fork(source, history);
             apply(&mut prepared.session);
             prepared.v2_state = state;
@@ -233,7 +233,7 @@ storage {
     fn commit_hook_result(&self, mid: &str, sid: &str, result: &Value, reason: &str, started: bool, events: &[std::sync::Arc<crate::types::BusEvent>]) -> Result<(), OperationError>;
     fn commit_transition(&self, sid: &str, patch: &Value, message: &MessageWithParts) -> Result<(), OperationError>;
 
-    fn fork_history(&self, source: &Session, up_to: Option<&str>, prepare: impl FnOnce(Vec<MessageWithParts>) -> Result<PreparedFork, OperationError>) -> Result<Session, OperationError>;
+    fn fork_history(&self, source: &Session, up_to: Option<&str>, inherit_v2: bool, prepare: impl FnOnce(Vec<MessageWithParts>, Option<Value>) -> Result<PreparedFork, OperationError>) -> Result<Session, OperationError>;
     fn apply_recovery(&self, plans: &[RecoveredTurn], message: impl FnMut(&str, i64) -> Result<MessageInfo, OperationError>, part: impl FnMut(&str, i64) -> Result<Value, OperationError>) -> Result<(Vec<std::sync::Arc<crate::types::BusEvent>>, Vec<String>), OperationError>;
     fn mark_compacted(&self, sid: &str, parts: &[Value]) -> Result<(), OperationError>;
     fn claim(&self, sid: &str) -> Result<(), OperationError>;

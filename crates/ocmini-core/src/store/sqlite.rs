@@ -358,8 +358,9 @@ impl SqliteBackend {
             if claimed == 0 {
                 return Err(OperationError::busy("Session is busy in another instance"));
             }
-            tx.execute("UPDATE session SET busy=1 WHERE id=?1", params![sid])
-                ?;
+            if tx.execute("UPDATE session SET busy=1 WHERE id=?1", params![sid])? == 0 {
+                return Err(OperationError::not_found("Session not found"));
+            }
             tx.commit()?;
             claims.insert(sid.to_owned(), token);
             // Another instance may have moved the session while it owned it.
@@ -569,6 +570,9 @@ impl SqliteBackend {
 
     pub fn create_session(&self, s: &Session) -> Result<(), OperationError> {
         self.transaction(|tx| {
+            if self.fenced.lock().unwrap().contains(&s.id) {
+                return Err(OperationError::busy("Session is being deleted"));
+            }
             // A creation hook can outlive the parent task's ownership claim.
             if let Some(parent) = &s.parent_id {
                 let exists: bool = tx.query_row(
@@ -1256,6 +1260,7 @@ impl SqliteBackend {
             // Only the lease holder settles a session's pending input.
             self.check_claim(tx, sid)?;
             tx.execute("UPDATE part SET json=json_set(json,'$.ignored',json('true')) WHERE message_id IN (SELECT message_id FROM inbox WHERE session_id=?1 AND started=0)",params![sid])?;
+            tx.execute("UPDATE message SET json=json_set(json,'$.ocminiV2Cancelled',json('true')) WHERE json_type(json,'$.ocminiV2Input')='object' AND id IN (SELECT message_id FROM inbox WHERE session_id=?1 AND started=0)", params![sid])?;
             tx.execute("DELETE FROM inbox WHERE session_id=?1", params![sid])
                 ?;
             Ok(())
@@ -1358,9 +1363,28 @@ impl SqliteBackend {
         &self,
         source: &Session,
         up_to: Option<&str>,
-        prepare: impl FnOnce(Vec<MessageWithParts>) -> Result<PreparedFork, OperationError>,
+        inherit_v2: bool,
+        prepare: impl FnOnce(
+            Vec<MessageWithParts>,
+            Option<Value>,
+        ) -> Result<PreparedFork, OperationError>,
     ) -> Result<Session, OperationError> {
         self.transaction(|tx| {
+            // Before hooks can outlast the source or overlap a new turn.
+            // Check which session owns this ID in the transaction that copies it.
+            let busy: Option<bool> = tx
+                .query_row(
+                    "SELECT busy FROM session WHERE id=?1 AND json_extract(json,'$.time.created')=?2 AND json_extract(json,'$.slug')=?3",
+                    params![source.id, source.time.created, source.slug],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match busy {
+                None => return Err(OperationError::not_found("Session not found")),
+                Some(true) => return Err(OperationError::busy("Session is busy")),
+                Some(false) => {}
+            }
+            let source_state = inherit_v2.then(|| v2::read_state(tx, &source.id)).transpose()?;
             // Undelivered and retracted input is not conversation history.
             let undelivered: std::collections::HashSet<String> = tx
                 .prepare("SELECT message_id FROM inbox WHERE session_id=?1 AND started=0")?
@@ -1388,7 +1412,7 @@ impl SqliteBackend {
                 })
                 .collect::<Result<_, _>>()?;
             drop(position);
-            let PreparedFork { session: s, messages: copied, v2_state } = prepare(history)?;
+            let PreparedFork { session: s, messages: copied, v2_state } = prepare(history, source_state)?;
             if copied.len() != positions.len() {
                 return Err("Fork copy does not match its source history".into());
             }

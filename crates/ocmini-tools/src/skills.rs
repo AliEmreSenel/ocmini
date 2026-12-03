@@ -113,17 +113,16 @@ fn skill_name<'a>(fields: &'a serde_json::Map<String, Value>, path: &'a Path) ->
 
 fn read_summary(path: &Path) -> Option<Value> {
     use std::io::BufRead;
-    let mut reader = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let mut reader = std::io::BufReader::new(crate::files::open_regular(path).ok()?);
     let mut head = String::new();
     reader.read_line(&mut head).ok()?;
-    if head.trim_start_matches('\u{feff}').trim_end() == "---" {
+    if matches!(head.trim_start_matches('\u{feff}'), "---\n" | "---\r\n") {
         loop {
-            let mut line = String::new();
-            if reader.read_line(&mut line).ok()? == 0 {
+            let start = head.len();
+            if reader.read_line(&mut head).ok()? == 0 {
                 break;
             }
-            head.push_str(&line);
-            if line.trim_end() == "---" {
+            if head[start..].trim_end_matches(['\r', '\n']) == "---" {
                 break;
             }
         }
@@ -245,6 +244,7 @@ mod tests {
             ),
             ("two", "No front matter at all\n"),
             ("three", "\u{feff}---\r\nname: third\r\n---\r\nBody\r\n"),
+            ("four", "---\n--- \nname: fourth\n---\nBody four\n"),
         ] {
             std::fs::create_dir_all(root.path().join(dir)).unwrap();
             std::fs::write(root.path().join(dir).join("SKILL.md"), text).unwrap();
@@ -259,8 +259,8 @@ mod tests {
         };
         let full = ours(list(None, &extra));
         let short = ours(summaries(None, &extra));
-        assert_eq!(full.len(), 3);
-        assert_eq!(short.len(), 3);
+        assert_eq!(full.len(), 4);
+        assert_eq!(short.len(), 4);
         for (full, short) in full.iter().zip(&short) {
             for key in ["name", "description", "location"] {
                 assert_eq!(full[key], short[key], "{key}");

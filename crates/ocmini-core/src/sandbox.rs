@@ -33,7 +33,7 @@ impl Entry {
     /// Cancels the host work of the environment being replaced, and every
     /// snapshot of it, so work started from a stale snapshot stops too.
     fn end_host_work(&mut self) {
-        std::mem::replace(&mut self.host, CancellationToken::new()).cancel();
+        self.host.cancel();
         for (_, call) in self.calls.drain() {
             call.cancel();
         }
@@ -367,7 +367,7 @@ impl Registry {
         let (mut found, mut current_row) = (false, true);
         app.store.mutate_session(&session.id, |current| {
             found = true;
-            if current.sandbox != session.sandbox {
+            if current.sandbox != session.sandbox || current.directory != session.directory {
                 current_row = false;
                 return Ok(false);
             }
@@ -399,6 +399,7 @@ impl Registry {
             // cancelled here, before the sweep below, so a job it registers
             // after the sweep sees the cancellation and stops itself.
             entry.end_host_work();
+            entry.host = CancellationToken::new();
             // Jobs started without a sandbox must not outlive a new one, and
             // file changes prepared for the old environment cannot commit in
             // the new one; their path reservations end here.
@@ -468,6 +469,22 @@ impl Registry {
     }
     pub fn start(&self, session: &Session, app: &crate::engine::App) -> Result<(), OperationError> {
         let mut entries = self.entries.lock().unwrap();
+        // A caller can have loaded the session before a delete removed its
+        // runner. Check that snapshot before creating a new registry entry.
+        let current;
+        let session = if entries.contains_key(&session.id) {
+            session
+        } else {
+            current = app
+                .store
+                .get_session(&session.id)?
+                .filter(|s| s.slug == session.slug && s.time.created == session.time.created)
+                .ok_or_else(|| OperationError::not_found("Session not found"))?;
+            if current.directory != session.directory {
+                return Err(OperationError::busy("Session directory changed; retry"));
+            }
+            &current
+        };
         self.start_inner(&mut entries, session, app, true)
             .map(|_| ())
     }
@@ -717,28 +734,31 @@ impl Registry {
             .request(id, method, args, cancel, lease, directory)
             .await
     }
-    pub fn stop_jobs(self: &Arc<Self>, id: &str) {
-        let ids = descendants(&self.entries.lock().unwrap(), id);
-        for id in ids {
-            if self.enabled(&id) {
-                let registry = self.clone();
-                tokio::spawn(async move {
-                    let _ = registry
-                        .request(
-                            &id,
-                            "stop_jobs",
-                            serde_json::json!({}),
-                            CancellationToken::new(),
-                        )
-                        .await;
-                });
-            }
+    pub fn stop_jobs(&self, id: &str) {
+        let entries = self.entries.lock().unwrap();
+        for id in descendants(&entries, id) {
+            let Some(runner) = entries.get(&id).and_then(|entry| entry.runner.clone()) else {
+                continue;
+            };
+            // A sandbox update may replace this runner before the stop runs.
+            tokio::spawn(async move {
+                let _ = runner
+                    .request(
+                        "stop_jobs",
+                        serde_json::json!({"_ocmini_session":id}),
+                        CancellationToken::new(),
+                        None,
+                        None,
+                    )
+                    .await;
+            });
         }
     }
     pub fn end(&self, id: &str) {
         let mut entries = self.entries.lock().unwrap();
         for id in descendants(&entries, id) {
-            if let Some(entry) = entries.remove(&id) {
+            if let Some(mut entry) = entries.remove(&id) {
+                entry.end_host_work();
                 if let Some(runner) = entry.runner {
                     runner.stop("Session ended");
                 }
@@ -1165,13 +1185,12 @@ mod tests {
         let call = CancellationToken::new();
         let bound = registry.bind_host("ses", &host, &call);
         assert!(!call.is_cancelled());
-        registry
-            .entries
-            .lock()
-            .unwrap()
-            .get_mut("ses")
-            .unwrap()
-            .end_host_work();
+        {
+            let mut entries = registry.entries.lock().unwrap();
+            let entry = entries.get_mut("ses").unwrap();
+            entry.end_host_work();
+            entry.host = CancellationToken::new();
+        }
         // No task has to run first: the call already reads as cancelled.
         assert!(call.is_cancelled());
         drop(bound);

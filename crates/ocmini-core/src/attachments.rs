@@ -80,6 +80,7 @@ pub fn base64_data_url(url: &str) -> Result<(String, String), String> {
         }
         let mut buffer = [0u8; 3 * 1024];
         let mut pieces = data.as_bytes().chunks(4 * 1024).peekable();
+        let mut size = 0;
         while let Some(piece) = pieces.next() {
             // Each piece is whole quads, so a piece decodes alone exactly
             // as it does in place, except that padding may only end the
@@ -87,9 +88,12 @@ pub fn base64_data_url(url: &str) -> Result<(String, String), String> {
             if pieces.peek().is_some() && piece.contains(&b'=') {
                 return Err("Invalid attachment base64: padding before the end".into());
             }
-            base64::engine::general_purpose::STANDARD
+            size += base64::engine::general_purpose::STANDARD
                 .decode_slice(piece, &mut buffer)
-                .map_err(|e| format!("Invalid attachment base64: {e}"))?;
+                .map_err(|e| format!("Invalid attachment base64: {e}"))? as u64;
+        }
+        if size > MAX_BYTES {
+            return Err("Attachment exceeds 20 MiB".into());
         }
         return Ok((mime.to_owned(), url.to_owned()));
     }
@@ -272,11 +276,18 @@ mod tests {
         if unpadded.len() != url.len() {
             assert!(base64_data_url(&unpadded).is_err());
         }
-        let oversized = format!(
+        let mut oversized = format!(
             "data:image/png;base64,{}",
             "A".repeat((MAX_BYTES.div_ceil(3) * 4 + 4) as usize)
         );
         assert!(base64_data_url(&oversized).unwrap_err().contains("20 MiB"));
+        // A final unpadded quad can exceed the decoded limit even when
+        // its encoded length is the same as a padded attachment that fits.
+        oversized.truncate(oversized.len() - 4);
+        assert!(matches!(base64_data_url(&oversized), Err(e) if e.contains("20 MiB")));
+        oversized.pop();
+        oversized.push('=');
+        assert!(base64_data_url(&oversized).is_ok());
         // Percent-encoded data is sized before it is decoded, escapes and all.
         let mut plain = format!("data:text/plain,{}", "a".repeat(MAX_BYTES as usize + 1));
         assert!(base64_data_url(&plain).unwrap_err().contains("20 MiB"));
