@@ -22,6 +22,8 @@ struct Entry {
     /// Identifies `runner`, so a file handle can tell whether the runner that
     /// created it is still the one serving the session.
     generation: u64,
+    /// Which registration owns cleanup until a fork commits.
+    pending_fork: Option<u64>,
     /// Cancelled when the session's execution environment changes. A
     /// snapshot holding it uncancelled still describes the current entry.
     host: CancellationToken,
@@ -30,6 +32,12 @@ struct Entry {
     calls: HashMap<u64, CancellationToken>,
 }
 impl Entry {
+    fn require_created(&self) -> Result<(), OperationError> {
+        if self.pending_fork.is_some() {
+            return Err(OperationError::busy("Session is being created"));
+        }
+        Ok(())
+    }
     /// Cancels the host work of the environment being replaced, and every
     /// snapshot of it, so work started from a stale snapshot stops too.
     fn end_host_work(&mut self) {
@@ -363,6 +371,9 @@ impl Registry {
         }
         let saved = Arc::new(serde_json::to_value(&settings).map_err(|e| refused(e.to_string()))?);
         let mut entries = self.entries.lock().unwrap();
+        if let Some(entry) = entries.get(&session.id) {
+            entry.require_created()?;
+        }
         // Compare and set within the write transaction.
         let (mut found, mut current_row) = (false, true);
         app.store.mutate_session(&session.id, |current| {
@@ -494,6 +505,9 @@ impl Registry {
         app: &crate::engine::App,
     ) -> Result<(), OperationError> {
         let mut entries = self.entries.lock().unwrap();
+        if let Some(entry) = entries.get(&session.id) {
+            entry.require_created()?;
+        }
         let existing = entries.contains_key(&session.id);
         session.sandbox = Some((*self.start_inner(&mut entries, session, app, false)?).clone());
         let result = app.store.create_session(session);
@@ -511,6 +525,64 @@ impl Registry {
         }
         result
     }
+    /// Start a fork's fresh root runner before publishing the session. The
+    /// registry entry is ready when the database commits, with the registry
+    /// unlocked while the transcript is copied.
+    pub(crate) fn save_fork(
+        &self,
+        mut session: Session,
+        app: &crate::engine::App,
+        save: impl FnOnce(Session) -> Result<Session, OperationError>,
+    ) -> Result<Session, OperationError> {
+        struct Registration<'a> {
+            registry: &'a Registry,
+            id: String,
+            generation: u64,
+            committed: bool,
+        }
+        impl Drop for Registration<'_> {
+            fn drop(&mut self) {
+                let mut entries = self.registry.entries.lock().unwrap();
+                let Some(entry) = entries
+                    .get_mut(&self.id)
+                    .filter(|entry| entry.pending_fork == Some(self.generation))
+                else {
+                    return;
+                };
+                if self.committed {
+                    entry.pending_fork = None;
+                    return;
+                }
+                let discarded = entries.remove(&self.id);
+                drop(entries);
+                if let Some(mut entry) = discarded {
+                    entry.end_host_work();
+                    if let Some(runner) = entry.runner {
+                        runner.stop("Fork creation failed");
+                    }
+                }
+            }
+        }
+        let mut registration = {
+            let mut entries = self.entries.lock().unwrap();
+            if entries.contains_key(&session.id) || app.store.get_session(&session.id)?.is_some() {
+                return Err(OperationError::busy("Session ID is already in use"));
+            }
+            session.sandbox =
+                Some((*self.start_inner(&mut entries, &session, app, false)?).clone());
+            let entry = entries.get_mut(&session.id).expect("new fork entry");
+            entry.pending_fork = Some(entry.generation);
+            Registration {
+                registry: self,
+                id: session.id.clone(),
+                generation: entry.generation,
+                committed: false,
+            }
+        };
+        let result = save(session);
+        registration.committed = result.is_ok();
+        result
+    }
     fn verify_saved(
         entries: &HashMap<String, Entry>,
         id: &str,
@@ -519,7 +591,11 @@ impl Registry {
     ) -> Result<(), OperationError> {
         let mut root_id = id;
         let mut root = entries.get(root_id).ok_or("Sandbox entry is unavailable")?;
-        while let Some(parent) = &root.parent {
+        loop {
+            root.require_created()?;
+            let Some(parent) = &root.parent else {
+                break;
+            };
             root_id = parent;
             root = entries
                 .get(root_id)
@@ -638,6 +714,7 @@ impl Registry {
                     policy: policy.clone(),
                     runner: None,
                     generation: 0,
+                    pending_fork: None,
                     host: CancellationToken::new(),
                     calls: HashMap::new(),
                 },
@@ -651,6 +728,7 @@ impl Registry {
                 policy,
                 runner,
                 generation: next_generation(),
+                pending_fork: None,
                 host: CancellationToken::new(),
                 calls: HashMap::new(),
             },
@@ -662,6 +740,13 @@ impl Registry {
     /// if the sandbox changes while the work waits.
     pub fn environment(&self, id: &str) -> Environment {
         match self.entries.lock().unwrap().get(id) {
+            // Until the fork commits, dispatch finds no runner and cannot
+            // fall back to running work on the host.
+            Some(entry) if entry.pending_fork.is_some() => Environment {
+                sandboxed: true,
+                runner: None,
+                host: None,
+            },
             Some(entry) => Environment {
                 sandboxed: entry.policy.is_some(),
                 runner: entry
@@ -693,7 +778,7 @@ impl Registry {
         // A change replaces and cancels the entry's token under this lock,
         // so an uncancelled `host` is still the entry's own.
         match entries.get_mut(id) {
-            Some(entry) if !host.is_cancelled() => {
+            Some(entry) if entry.pending_fork.is_none() && !host.is_cancelled() => {
                 entry.calls.insert(key, cancel.clone());
             }
             _ => cancel.cancel(),
@@ -737,7 +822,11 @@ impl Registry {
     pub fn stop_jobs(&self, id: &str) {
         let entries = self.entries.lock().unwrap();
         for id in descendants(&entries, id) {
-            let Some(runner) = entries.get(&id).and_then(|entry| entry.runner.clone()) else {
+            let Some(runner) = entries
+                .get(&id)
+                .filter(|entry| entry.pending_fork.is_none())
+                .and_then(|entry| entry.runner.clone())
+            else {
                 continue;
             };
             // A sandbox update may replace this runner before the stop runs.
@@ -1177,6 +1266,7 @@ mod tests {
                 policy: None,
                 runner: None,
                 generation: 0,
+                pending_fork: None,
                 host: CancellationToken::new(),
                 calls: HashMap::new(),
             },

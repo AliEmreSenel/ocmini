@@ -1648,13 +1648,29 @@ async fn a_finished_job_in_a_sandbox_without_proc_is_reaped() {
 
 #[tokio::test]
 async fn background_stop_escalates_where_the_runner_cannot_see_proc() {
-    // The shell exits on SIGTERM, but its worker ignores it. Without /proc
-    // (read-only preset) the runner cannot watch the group, yet the stop must
-    // still reach the worker with SIGKILL.
+    check_read_only_background_stop("sh -c 'trap \"\" TERM; exec sleep 30' & wait", Some(2)).await;
+}
+
+#[tokio::test]
+async fn background_stop_reaches_a_worker_after_its_shell_exits_without_proc() {
+    check_read_only_background_stop("sh -c 'trap \"\" TERM; exec sleep 30' & exit 0", Some(1))
+        .await;
+}
+
+#[tokio::test]
+async fn background_cleanup_reaps_the_shell_when_an_uninspectable_worker_closes_its_marker() {
+    check_read_only_background_stop(
+        "bash -c 'for ((fd=3; fd<64; fd++)); do exec {fd}>&-; done; exec sleep 30' & exit 0",
+        None,
+    )
+    .await;
+}
+
+async fn check_read_only_background_stop(command: &str, live_before_stop: Option<usize>) {
     let provider = Provider::start(vec![
         tool_script(
             "bash",
-            json!({"command":"sh -c 'trap \"\" TERM; exec sleep 30' & wait","background":true}),
+            json!({"command":command,"background":true}),
             "stubborn_job",
         ),
         text_script("Started", ""),
@@ -1707,14 +1723,27 @@ async fn background_stop_escalates_where_the_runner_cannot_see_proc() {
             })
             .count()
     };
+    let Some(expected) = live_before_stop else {
+        // The last marker writer is gone while the worker is still alive.
+        // Before it reaps the shell the runner must clean up the group.
+        let leader = format!("/proc/{pid}");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while Path::new(&leader).exists() || members(false) != 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the shell and worker should both exit when the marker closes");
+        return;
+    };
     tokio::time::timeout(Duration::from_secs(3), async {
         // The exec into sleep happens after the worker sets SIGTERM to ignore.
-        while members(false) < 2 || members(true) == 0 {
+        while members(false) != expected || members(true) == 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("the shell and its worker run");
+    .expect("the worker is running in the expected group");
     provider
         .push(tool_script(
             "background_stop",

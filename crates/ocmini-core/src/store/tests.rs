@@ -377,7 +377,7 @@ fn a_child_cannot_be_saved_after_its_parent_is_deleted() {
 }
 
 #[test]
-fn a_fork_cannot_use_a_source_that_became_busy_or_was_deleted() {
+fn a_fork_rechecks_source_availability_and_location() {
     let root = crate::test_tempdir().unwrap();
     let path = root.path().join("history.db");
     let forking = Store::from_backend(SqliteBackend::open(&path, "forking").unwrap());
@@ -393,6 +393,16 @@ fn a_fork_cannot_use_a_source_that_became_busy_or_was_deleted() {
         Err(error) if error.kind == crate::types::FailureKind::Busy
     ));
     other.release(&source.id);
+    other
+        .mutate_session(&source.id, |session| {
+            session.directory = "/moved".into();
+            Ok(true)
+        })
+        .unwrap();
+    assert!(matches!(
+        forking.try_fork(&source, None),
+        Err(error) if error.kind == crate::types::FailureKind::Busy && error.contains("directory changed")
+    ));
     let ids = std::slice::from_ref(&source.id);
     other.fence(ids).unwrap();
     assert!(other.delete_session_checked(&source.id, ids).unwrap());

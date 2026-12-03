@@ -133,16 +133,15 @@ shared {
         })?.ok_or_else(|| OperationError::not_found("Session not found")).map(|_| ())
     }
     fn try_fork(&self, source: &Session, up_to: Option<&str>) -> Result<Session, OperationError> {
-        self.try_fork_with(source, up_to, false, |_| {}, |_, _| Ok(None))
+        self.try_fork_with(source, up_to, shared::new_fork(source), false, |_, _| Ok(None))
     }
     // Copies settled history and commits the fork's own fields and v2 state
     // in the same transaction, so a failed fork leaves nothing behind.
     // `v2_state` sees the source history that is being copied.
-    fn try_fork_with(&self, source: &Session, up_to: Option<&str>, inherit_v2: bool, apply: impl FnOnce(&mut Session), v2_state: impl FnOnce(Option<Value>, &[MessageWithParts]) -> Result<Option<Value>, OperationError>) -> Result<Session, OperationError> {
+    fn try_fork_with(&self, source: &Session, up_to: Option<&str>, session: Session, inherit_v2: bool, v2_state: impl FnOnce(Option<Value>, &[MessageWithParts]) -> Result<Option<Value>, OperationError>) -> Result<Session, OperationError> {
         self.fork_history(source, up_to, inherit_v2, |history, source_state| {
             let state = v2_state(source_state, &history)?;
-            let mut prepared = shared::prepare_fork(source, history);
-            apply(&mut prepared.session);
+            let mut prepared = shared::prepare_fork(session, history, !inherit_v2);
             prepared.v2_state = state;
             Ok(prepared)
         })
@@ -407,6 +406,7 @@ storage {
     fn v2_revert(&self, sid: &str, boundary: Option<&str>) -> Result<(), OperationError>;
     fn v2_move(&self, sid: &str, directory: &str, record: &MessageWithParts) -> Result<(), OperationError>;
     fn v2_instructions(&self, sid: &str) -> Result<String, OperationError>;
+    fn v2_history_status(&self, sid: &str) -> Result<Option<(bool, Option<String>)>, OperationError>;
     fn v2_page(
         &self,
         sid: &str,

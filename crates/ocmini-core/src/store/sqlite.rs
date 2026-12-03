@@ -1372,17 +1372,20 @@ impl SqliteBackend {
         self.transaction(|tx| {
             // Before hooks can outlast the source or overlap a new turn.
             // Check which session owns this ID in the transaction that copies it.
-            let busy: Option<bool> = tx
+            let current: Option<(bool, String)> = tx
                 .query_row(
-                    "SELECT busy FROM session WHERE id=?1 AND json_extract(json,'$.time.created')=?2 AND json_extract(json,'$.slug')=?3",
+                    "SELECT busy, json_extract(json,'$.directory') FROM session WHERE id=?1 AND json_extract(json,'$.time.created')=?2 AND json_extract(json,'$.slug')=?3",
                     params![source.id, source.time.created, source.slug],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            match busy {
+            match current {
                 None => return Err(OperationError::not_found("Session not found")),
-                Some(true) => return Err(OperationError::busy("Session is busy")),
-                Some(false) => {}
+                Some((true, _)) => return Err(OperationError::busy("Session is busy")),
+                Some((false, directory)) if directory != source.directory => {
+                    return Err(OperationError::busy("Session directory changed; retry"));
+                }
+                Some((false, _)) => {}
             }
             let source_state = inherit_v2.then(|| v2::read_state(tx, &source.id)).transpose()?;
             // Undelivered and retracted input is not conversation history.
@@ -1415,6 +1418,9 @@ impl SqliteBackend {
             let PreparedFork { session: s, messages: copied, v2_state } = prepare(history, source_state)?;
             if copied.len() != positions.len() {
                 return Err("Fork copy does not match its source history".into());
+            }
+            if self.fenced.lock().unwrap().contains(&s.id) {
+                return Err(OperationError::busy("Session is being deleted"));
             }
             tx.execute("INSERT INTO session(id,json,time_created,time_updated,parent_id,directory) VALUES(?1,?2,?3,?4,NULL,?5)", params![s.id,serde_json::to_string(&s).map_err(data_error)?,s.time.created,s.time.updated,scope_key(&s.directory)])?;
             for (m, position) in copied.into_iter().zip(positions) {

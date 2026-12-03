@@ -41,6 +41,72 @@ async fn web_interface_shares_the_password_gate_and_serves_the_page() {
 }
 
 #[tokio::test]
+async fn web_status_exposes_a_remote_turn_finished_between_idle_polls() {
+    let provider = Provider::start(vec![text_script("Remote reply", "")]).await;
+    let server = TestServer::start(&provider, json!({})).await;
+    let created = post(
+        &server,
+        "/api/session",
+        json!({"title":"Remote watch test","location":{"directory":server.directory}}),
+    )
+    .await;
+    let sid = created["data"]["id"].as_str().unwrap();
+    let status_path = format!("/web/api/session/{sid}/status");
+    let status = || async { json_of(server.get(&status_path).send().await.unwrap(), 200).await };
+    assert_eq!(
+        status().await,
+        json!({"busy":false,"local":false,"latestMessageID":null})
+    );
+
+    let (mut sibling, sibling_url) = launch(server.root.path(), &server.directory).await;
+    let prompt = |body: Value| {
+        server
+            .client
+            .post(format!("{sibling_url}/api/session/{sid}/prompt"))
+            .json(&body)
+            .send()
+    };
+    json_of(
+        prompt(json!({"text":"Quick remote turn"})).await.unwrap(),
+        200,
+    )
+    .await;
+    let settled = server
+        .client
+        .post(format!("{sibling_url}/api/experimental/session/{sid}/wait"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(settled.status(), 204);
+    let after = status().await;
+    assert_eq!(after["busy"], false);
+    assert_eq!(after["local"], false);
+    assert!(after["latestMessageID"].is_string());
+    let history = json_of(
+        server
+            .get(&format!("/api/session/{sid}/message?order=desc&limit=1"))
+            .send()
+            .await
+            .unwrap(),
+        200,
+    )
+    .await;
+    assert_eq!(after["latestMessageID"], history["data"][0]["id"]);
+    assert_eq!(history["data"][0]["type"], "idle");
+
+    // Undelivered input is absent from both the page and its revision.
+    json_of(
+        prompt(json!({"text":"Only queued","resume":false}))
+            .await
+            .unwrap(),
+        200,
+    )
+    .await;
+    assert_eq!(status().await, after);
+    sibling.kill().await.unwrap();
+}
+
+#[tokio::test]
 async fn sessions_choose_a_sandbox_at_creation_and_change_its_preset_and_rules() {
     let provider = Provider::start(vec![]).await;
     let server = TestServer::start(&provider, json!({})).await;
@@ -71,7 +137,10 @@ async fn sessions_choose_a_sandbox_at_creation_and_change_its_preset_and_rules()
         200,
     )
     .await;
-    assert_eq!(status, json!({"busy":false,"local":false}));
+    assert_eq!(
+        status,
+        json!({"busy":false,"local":false,"latestMessageID":null})
+    );
 
     for body in [
         json!({"location":{"directory":server.directory},"sandbox":"no-such-preset"}),

@@ -7,6 +7,7 @@ pub use backend::{
     AdmissionReservation, HistoryBackend, HookDeliveryBudget, HookDeliveryRecord, InterruptedTurn,
     OutboxIntent, RecoveredTurn, SessionScope,
 };
+pub(crate) use shared::new_fork;
 pub use shared::PreparedFork;
 use std::path::Path;
 

@@ -419,6 +419,65 @@ async fn v2_deferred_inputs_are_hidden_cancelled_and_delivered_without_duplicate
 }
 
 #[tokio::test]
+async fn v2_a_sandbox_refusal_leaves_no_fork() {
+    let provider = Provider::start(vec![]).await;
+    let server = TestServer::start(&provider, json!({})).await;
+    let sid = session(&server).await;
+    let store = ocmini_core::store::Store::open(
+        &server.root.path().join(".local/share/ocmini/ocmini.db"),
+        "fork-sandbox-test",
+    )
+    .unwrap();
+    store
+        .mutate_session(&sid, |session| {
+            session.sandbox = Some(json!({"preset":"off","config":{"off":"invalid"}}));
+            Ok(true)
+        })
+        .unwrap();
+
+    let response = server
+        .post(&format!("/api/session/{sid}/fork"), &json!({}))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.text().await.unwrap();
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("Sandbox"), "{body}");
+    let sessions = store.list_sessions(None).unwrap();
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+    assert_eq!(sessions[0].id, sid);
+}
+
+#[tokio::test]
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
+async fn v2_a_runner_start_failure_leaves_no_fork() {
+    let provider = Provider::start(vec![]).await;
+    let server = TestServer::start(&provider, json!({"sandbox":"read-only"})).await;
+    let sid = session(&server).await;
+    let scratch = server.root.path().join(".local/share/ocmini/sandbox");
+    let saved_scratch = scratch.with_file_name("saved-sandbox");
+    std::fs::rename(&scratch, &saved_scratch).unwrap();
+    std::fs::write(&scratch, "obstruct new runner scratch directories").unwrap();
+
+    let path = format!("/api/session/{sid}/fork");
+    let response = server.post(&path, &json!({})).send().await.unwrap();
+    let status = response.status();
+    let body = response.text().await.unwrap();
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("Sandbox"), "{body}");
+    let listing = get(&server, "/api/session").await;
+    let sessions = listing["data"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1, "{listing}");
+    assert_eq!(sessions[0]["id"], sid);
+
+    std::fs::remove_file(&scratch).unwrap();
+    std::fs::rename(&saved_scratch, &scratch).unwrap();
+    let fork = post(&server, &path, json!({})).await;
+    assert_ne!(fork["data"]["id"], sid);
+}
+
+#[tokio::test]
 async fn v2_history_revert_fork_move_and_pagination_preserve_files_and_instructions() {
     let provider = Provider::start(vec![text_script("A", ""), text_script("B", "")]).await;
     let server = TestServer::start(&provider, json!({})).await;

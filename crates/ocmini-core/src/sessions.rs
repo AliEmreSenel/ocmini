@@ -665,46 +665,48 @@ async fn fork_inner(
     }
     fields.extra.clear();
     apply_public_fields(&mut fields, &input, true)?;
+    let fork = {
+        let mut fork = crate::store::new_fork(source);
+        fork.title = fields.title;
+        fork.sandbox = fields.sandbox;
+        fork.extra.extend(fields.extra);
+        fork
+    };
     // A v2 fork inherits the source's selections and instructions and records
     // where it was cut, taken from the same snapshot as the copied history.
-    let source_id = source.id.clone();
-    let session = app.store.try_fork_with(
-        source,
-        boundary,
-        v2,
-        |session| {
-            session.title = fields.title;
-            session.sandbox = fields.sandbox;
-            session.extra.extend(fields.extra);
-            if v2 {
-                session.cost = 0.0;
-                session.tokens = crate::types::Tokens::default();
-            }
-        },
-        |source_state, history| {
-            let Some(mut state) = source_state else {
-                return Ok(None);
-            };
-            if let Some(state) = state.as_object_mut() {
-                for key in ["revert", "outcome", "busy", "idle", "fork"] {
-                    state.remove(key);
+    let save = |fork| {
+        app.store
+            .try_fork_with(source, boundary, fork, v2, |source_state, history| {
+                let Some(mut state) = source_state else {
+                    return Ok(None);
+                };
+                if let Some(state) = state.as_object_mut() {
+                    for key in ["revert", "outcome", "busy", "idle", "fork"] {
+                        state.remove(key);
+                    }
                 }
-            }
-            let cut = match boundary {
-                Some(id) => Some(json!({"type":"before","messageID":id})),
-                None => history
-                    .iter()
-                    .rev()
-                    .find(|m| crate::v2::wire::message(m).is_some())
-                    .map(|m| json!({"type":"through","messageID":m.info.id})),
-            };
-            if let Some(cut) = cut {
-                state["fork"] = json!({"sessionID":source_id,"boundary":cut});
-            }
-            Ok(Some(state))
-        },
-    )?;
-    start_sandbox(&app, &session)?;
+                let cut = match boundary {
+                    Some(id) => Some(json!({"type":"before","messageID":id})),
+                    None => history
+                        .iter()
+                        .rev()
+                        .find(|m| crate::v2::wire::message(m).is_some())
+                        .map(|m| json!({"type":"through","messageID":m.info.id})),
+                };
+                if let Some(cut) = cut {
+                    state["fork"] = json!({"sessionID":source.id,"boundary":cut});
+                }
+                Ok(Some(state))
+            })
+    };
+    #[cfg(feature = "sandbox")]
+    let session = crate::blocking::run(|| app.sandbox.save_fork(fork, &app, save))?;
+    #[cfg(not(feature = "sandbox"))]
+    let session = {
+        let mut fork = fork;
+        fork.sandbox = Some(disabled_sandbox(&app, &fork)?);
+        save(fork)?
+    };
     let created_context =
         json!({"directory":session.directory,"sessionID":session.id,"parentID":session.parent_id});
     app.hooks

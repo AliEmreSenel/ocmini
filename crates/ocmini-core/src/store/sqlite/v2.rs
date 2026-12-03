@@ -1,5 +1,24 @@
 use super::*;
 
+const V2_HISTORY: &str = "FROM message m LEFT JOIN inbox i ON i.message_id=m.id AND i.started=0
+    WHERE m.session_id=?1 AND i.message_id IS NULL
+    AND coalesce(json_extract(m.json,'$.ocminiV2Cancelled'),0)=0
+    AND coalesce(json_extract(m.json,'$.command'),'')!='__ocmini_compact'";
+
+// The watcher only compares history heads once the session is idle. No parts
+// or session configuration are loaded. The role check excludes legacy rows
+// that v2's message projection skips.
+static V2_HISTORY_STATUS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "SELECT busy, CASE WHEN NOT busy THEN (
+        SELECT m.id {V2_HISTORY}
+        AND (m.role IN ('user','assistant') OR json_type(m.json,'$.ocminiV2')='object'
+             OR json_extract(m.json,'$.summary')=1 OR json_extract(m.json,'$.agent')='compaction')
+        ORDER BY m.rowid DESC LIMIT 1
+    ) END FROM session WHERE id=?1"
+    )
+});
+
 impl SqliteBackend {
     pub fn v2_state(&self, sid: &str) -> Result<Value, OperationError> {
         self.with_read(|c| read_state(c, sid))
@@ -135,6 +154,18 @@ impl SqliteBackend {
             })
             .unwrap_or_default())
     }
+    pub fn v2_history_status(
+        &self,
+        sid: &str,
+    ) -> Result<Option<(bool, Option<String>)>, OperationError> {
+        self.with_read(|c| {
+            c.prepare_cached(&V2_HISTORY_STATUS)?
+                .query_row([sid], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()
+                .map_err(Into::into)
+        })
+    }
+
     pub fn v2_page(
         &self,
         sid: &str,
@@ -168,7 +199,7 @@ impl SqliteBackend {
                 "AND ?2 IS NULL"
             };
             let sql = format!(
-                "SELECT m.rowid,m.id,m.json FROM message m LEFT JOIN inbox i ON i.message_id=m.id AND i.started=0 WHERE m.session_id=?1 AND i.message_id IS NULL AND coalesce(json_extract(m.json,'$.ocminiV2Cancelled'),0)=0 AND coalesce(json_extract(m.json,'$.command'),'')!='__ocmini_compact' {after_clause} ORDER BY m.rowid {direction} LIMIT ?3"
+                "SELECT m.rowid,m.id,m.json {V2_HISTORY} {after_clause} ORDER BY m.rowid {direction} LIMIT ?3"
             );
             let mut q = tx.prepare(&sql)?;
             let rows = q.query_map(
@@ -515,6 +546,11 @@ mod tests {
         assert!(
             page_plan.contains("msg_sid_rowid") && !page_plan.contains("TEMP B-TREE"),
             "v2_page plan: {page_plan}"
+        );
+        let watch_plan = explain(&V2_HISTORY_STATUS.replace("?1", "'s'"));
+        assert!(
+            watch_plan.contains("msg_sid_rowid") && !watch_plan.contains("TEMP B-TREE"),
+            "history watcher plan: {watch_plan}"
         );
         let dir_plan = explain("SELECT s.json,coalesce(v.json,'{}') FROM session s LEFT JOIN v2_state v ON v.session_id=s.id WHERE s.directory='/tmp' AND (s.time_updated,s.id) < (100,'z') ORDER BY s.time_updated DESC,s.id DESC LIMIT 10");
         assert!(

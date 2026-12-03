@@ -39,29 +39,25 @@ pub fn router() -> Router<AppState> {
         .route("/web/api/session/{sid}/status", get(session_status))
 }
 
-/// Whether a session is running, and whether this process runs it. Live
-/// events only cover this process; a page watching work owned by another
-/// ocmini process (for example T3's server) reads history instead.
+/// Live events only cover this process. A page watching another process can
+/// compare the latest saved message with the history it already loaded.
 async fn session_status(
     State(st): State<AppState>,
     UrlPath(sid): UrlPath<String>,
 ) -> Result<Json<Value>> {
     blocking(move || {
-        if st.app.store.get_session(&sid)?.is_none() {
-            return Err(WebError::new(
-                StatusCode::NOT_FOUND,
-                "NotFoundError",
-                "Session not found",
-            ));
-        }
-        let busy = st.app.store.is_busy(&sid)?;
+        let (busy, latest) = st.app.store.v2_history_status(&sid)?.ok_or_else(|| {
+            WebError::new(StatusCode::NOT_FOUND, "NotFoundError", "Session not found")
+        })?;
         let local = st
             .app
             .statuses
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains_key(&sid);
-        Ok(Json(json!({"busy": busy, "local": local})))
+        Ok(Json(
+            json!({"busy": busy, "local": local, "latestMessageID": latest}),
+        ))
     })
     .await
 }

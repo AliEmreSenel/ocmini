@@ -546,6 +546,7 @@
       state.messages = [];
       state.byId.clear();
       for (const m of page.data.slice().reverse()) addMessage(m);
+      watchLatest = page.data[0]?.id ?? null;
       syncPromptHistory();
       state.olderCursor = page.cursor && page.cursor.next;
       state.pending.clear();
@@ -1200,14 +1201,15 @@
 
   // ---------- watching another process ----------
   // Live events cover only this server. A session run by another ocmini process
-  // (such as T3's own server) is followed through its saved history instead,
-  // only while it is open here and running there.
+  // (such as T3's own server) is followed through its saved history instead.
   let watchTimer = 0;
   let watchSignature = "";
+  let watchLatest = null;
   function stopWatching() {
     clearTimeout(watchTimer);
     watchTimer = 0;
     watchSignature = "";
+    watchLatest = null;
     if (state.remote) {
       state.remote = false;
       renderStatus();
@@ -1244,6 +1246,11 @@
         stopWatching();
         return openSession(sid);
       }
+      // The visible transcript can change even if both status checks see
+      // idle. Compare against the page we actually applied.
+      if (!status.busy && (status.latestMessageID ?? null) !== watchLatest) {
+        await refreshHistory(sid, current).catch(() => {});
+      }
       return again(5000);
     }
     if (!state.remote) {
@@ -1257,6 +1264,7 @@
   async function refreshHistory(sid, current) {
     const page = await api("GET", sessionPath(sid, "/message?order=desc&limit=80"));
     if (!current() || state.busy.has(sid)) return;
+    watchLatest = page.data[0]?.id ?? null;
     const signature = JSON.stringify(page.data);
     if (signature === watchSignature) return;
     watchSignature = signature;
@@ -1270,14 +1278,27 @@
     const freshIds = new Set(fresh.map((m) => m.id));
     const overlap = state.messages.findIndex((m) => freshIds.has(m.id));
     const keptOlder = overlap > 0 ? state.messages.slice(0, overlap) : [];
+    // Keep browser-only cards and event notices next to their saved messages.
+    const localAfter = new Map();
+    let anchor = null;
+    for (const m of state.messages.slice(keptOlder.length)) {
+      if (freshIds.has(m.id)) anchor = m.id;
+      else if (m.type === "info-card" || m.type === "notice") {
+        if (!localAfter.has(anchor)) localAfter.set(anchor, []);
+        localAfter.get(anchor).push(m);
+      }
+    }
     state.messages = [];
     state.byId.clear();
     for (const m of keptOlder) addMessage(m);
+    for (const m of localAfter.get(null) || []) addMessage(m);
     for (const m of fresh) {
+      state.pending.delete(m.id);
       (m.content || []).forEach((b, idx) => {
         if (b && open.has(b.id ? "id:" + b.id : m.id + ":" + idx)) b.open = true;
       });
       addMessage(m);
+      for (const local of localAfter.get(m.id) || []) addMessage(local);
     }
     if (!keptOlder.length) state.olderCursor = page.cursor && page.cursor.next;
     stick = nearBottom();

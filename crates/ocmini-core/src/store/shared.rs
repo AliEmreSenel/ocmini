@@ -11,7 +11,7 @@ pub struct PreparedFork {
     /// The fork's initial v2 state, committed with its history.
     pub v2_state: Option<Value>,
 }
-pub(super) fn prepare_fork(source: &Session, history: Vec<MessageWithParts>) -> PreparedFork {
+pub(crate) fn new_fork(source: &Session) -> Session {
     let mut s = source.clone();
     s.id = crate::types::hex_id("ses_");
     s.slug = crate::types::slug();
@@ -26,6 +26,14 @@ pub(super) fn prepare_fork(source: &Session, history: Vec<MessageWithParts>) -> 
     s.tokens = Tokens::default();
     s.extra.remove("revert");
     s.extra.remove("share");
+    s
+}
+
+pub(super) fn prepare_fork(
+    mut s: Session,
+    history: Vec<MessageWithParts>,
+    inherit_usage: bool,
+) -> PreparedFork {
     let mut ids = HashMap::new();
     let mut copied = Vec::new();
     for mut m in history {
@@ -41,14 +49,16 @@ pub(super) fn prepare_fork(source: &Session, history: Vec<MessageWithParts>) -> 
             .parent_id
             .as_ref()
             .and_then(|id| ids.get(id).cloned());
-        if let Some(tokens) = &m.info.tokens {
-            s.tokens.input += tokens.input;
-            s.tokens.output += tokens.output;
-            s.tokens.reasoning += tokens.reasoning;
-            s.tokens.cache.read += tokens.cache.read;
-            s.tokens.cache.write += tokens.cache.write;
+        if inherit_usage {
+            if let Some(tokens) = &m.info.tokens {
+                s.tokens.input += tokens.input;
+                s.tokens.output += tokens.output;
+                s.tokens.reasoning += tokens.reasoning;
+                s.tokens.cache.read += tokens.cache.read;
+                s.tokens.cache.write += tokens.cache.write;
+            }
+            s.cost += m.info.cost.unwrap_or(0.0);
         }
-        s.cost += m.info.cost.unwrap_or(0.0);
         for part in &mut m.parts {
             part["id"] = json!(crate::types::hex_id("prt_"));
             part["messageID"] = json!(new_id);
