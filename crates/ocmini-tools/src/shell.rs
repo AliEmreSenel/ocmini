@@ -290,10 +290,9 @@ struct BackgroundJob {
     /// cannot pass to another process, so the group is only probed or
     /// signalled while the shell runs or is held here, under the registry lock.
     held: Option<tokio::process::Child>,
-    /// A stop is escalating through the group. Its shell is then held while
-    /// the group answers at all, even where it cannot be watched, so the
-    /// escalation signals a group number that is still the job's.
-    stopping: bool,
+    /// Stops escalating through the group keep the shell held until they
+    /// finish signalling, even where the group cannot be watched.
+    stops: usize,
     done: std::sync::Arc<tokio::sync::Notify>,
 }
 
@@ -312,7 +311,7 @@ impl BackgroundJob {
         };
         match group_state(self.pid) {
             Group::Running => return true,
-            Group::Unknown if self.stopping => return true,
+            Group::Unknown if self.stops != 0 => return true,
             _ => {}
         }
         let _ = shell.try_wait();
@@ -568,7 +567,7 @@ pub async fn stop_background(
             if !already_exited {
                 // Send SIGTERM to the entire process group while holding the lock
                 // so the reaper cannot race to mark the leader exited first.
-                job.stopping = true;
+                job.stops += 1;
                 let _ = signal_group(job.pid, libc::SIGTERM);
             }
             (
@@ -598,12 +597,12 @@ pub async fn stop_background(
             });
         }
 
-        // The stop ends with this call, however it ends; see `stopping`.
+        // Each concurrent stop keeps its own hold until it finishes signalling.
         struct EndStop<'a>(&'a str);
         impl Drop for EndStop<'_> {
             fn drop(&mut self) {
                 if let Some(job) = lock_background().iter_mut().find(|job| job.id == self.0) {
-                    job.stopping = false;
+                    job.stops -= 1;
                     // Reaps a shell held only for the stop.
                     job.alive();
                 }
@@ -627,7 +626,7 @@ pub async fn stop_background(
         tokio::select! {
             _ = tokio::time::timeout(Duration::from_millis(250), wait_grace) => {}
             _ = cancel.cancelled() => {
-                signal_job(&id, libc::SIGKILL);
+                signal_job(&id, libc::SIGKILL)?;
                 return Err(failure("Background stop cancelled"));
             }
         }
@@ -635,8 +634,7 @@ pub async fn stop_background(
         // After the shell is reaped, a probe of the group's number can only
         // misreport, never signal: it reads exited once no member answers.
         let group_alive = || job_alive(&id) || group_state(pid) != Group::Empty;
-        let mut group_exited = true;
-        let killed = signal_job(&id, libc::SIGKILL);
+        let killed = signal_job(&id, libc::SIGKILL)?;
         drop(stop);
         if killed {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
@@ -660,8 +658,8 @@ pub async fn stop_background(
             while group_alive() && tokio::time::Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            group_exited = !group_alive();
         }
+        let group_exited = !group_alive();
 
         let exit = {
             let jobs = BACKGROUND.lock().unwrap();
@@ -672,10 +670,12 @@ pub async fn stop_background(
         };
         let output = if group_exited {
             format!("Stopped background job {id} (pid {pid}) and its process group.")
-        } else {
+        } else if killed {
             format!(
-                "Stopped background job {id} (pid {pid}); processes in its group were killed but had not exited after 1 second."
+                "Sent SIGKILL to background job {id} (pid {pid}); could not confirm that its process group exited."
             )
+        } else {
+            format!("Could not confirm that background job {id} (pid {pid}) and its process group exited.")
         };
         Ok(ToolOutput {
             title: format!("stopped background pid {pid}"),
@@ -836,16 +836,19 @@ fn job_alive(id: &str) -> bool {
 /// Sends `signal` to job `id`'s process group if a process of it remains,
 /// under the registry lock. Returns whether it was sent.
 #[cfg(unix)]
-fn signal_job(id: &str, signal: libc::c_int) -> bool {
+fn signal_job(id: &str, signal: libc::c_int) -> Result<bool, OperationError> {
     let mut jobs = lock_background();
     let Some(job) = jobs.iter_mut().find(|job| job.id == id) else {
-        return false;
+        return Ok(false);
     };
     if !job.alive() {
-        return false;
+        return Ok(false);
     }
-    let _ = signal_group(job.pid, signal);
-    true
+    match signal_group(job.pid, signal) {
+        Ok(()) => Ok(true),
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(false),
+        Err(error) => Err(failure(format!("Cannot stop background job {id}: {error}"))),
+    }
 }
 
 #[cfg(unix)]
@@ -1045,7 +1048,7 @@ pub async fn shell_background_with_description(
             exit: None,
             exited_at: None,
             held: None,
-            stopping: false,
+            stops: 0,
             done: done.clone(),
         });
     }
@@ -1124,7 +1127,7 @@ pub async fn shell_background_with_description(
                     // Hold the shell only while its group can be watched:
                     // otherwise nothing would ever tell when to reap it.
                     let state = group_state(pid);
-                    if state == Group::Running || job.stopping && state == Group::Unknown {
+                    if state == Group::Running || job.stops != 0 && state == Group::Unknown {
                         job.held = Some(child);
                         held = true;
                     } else if let Ok(Some(status)) = child.try_wait() {
@@ -1700,7 +1703,7 @@ mod tests {
                 exit: None,
                 exited_at: None,
                 held: None,
-                stopping: false,
+                stops: 0,
                 done: std::sync::Arc::new(tokio::sync::Notify::new()),
             },
             BackgroundJob {
@@ -1717,7 +1720,7 @@ mod tests {
                 exit: Some(Some(0)),
                 exited_at: Some(now),
                 held: None,
-                stopping: false,
+                stops: 0,
                 done: std::sync::Arc::new(tokio::sync::Notify::new()),
             },
             BackgroundJob {
@@ -1734,7 +1737,7 @@ mod tests {
                 exit: Some(Some(0)),
                 exited_at: Some(now - Duration::from_secs(120)),
                 held: None,
-                stopping: false,
+                stops: 0,
                 done: std::sync::Arc::new(tokio::sync::Notify::new()),
             },
             // The shell exited long ago, but its process group (this test's
@@ -1753,7 +1756,7 @@ mod tests {
                 exit: Some(Some(0)),
                 exited_at: Some(now - Duration::from_secs(120)),
                 held: Some(tokio::process::Command::new("true").spawn().unwrap()),
-                stopping: false,
+                stops: 0,
                 done: std::sync::Arc::new(tokio::sync::Notify::new()),
             },
         ];

@@ -340,36 +340,40 @@
   let sessionListing = 0;
   // The generation the cursor continues.
   let cursorListing = 0;
+  let cursorQuery;
+  const sessionListParams = () => ({
+    directory: state.scope === "project" ? state.dir : null,
+    parentID: "null",
+    archived: state.showArchived ? "true" : "false",
+    limit: 50,
+    search: $("#session-search").value.trim(),
+  });
   async function loadSessions(append = false) {
-    const search = $("#session-search").value.trim();
+    const query = q(sessionListParams());
     const paging = append && state.sessionCursor;
     // While a newer listing loads, the cursor belongs to the list it replaces.
-    if (paging && cursorListing !== sessionListing) return;
+    if (paging && (cursorListing !== sessionListing || cursorQuery !== query)) return;
     const listing = paging ? sessionListing : ++sessionListing;
-    const params = paging
-      ? { cursor: state.sessionCursor }
-      : {
-          directory: state.scope === "project" ? state.dir : null,
-          parentID: "null",
-          archived: state.showArchived ? "true" : "false",
-          limit: 50,
-          search,
-        };
+    const cursor = paging ? state.sessionCursor : null;
+    if (!paging && cursorQuery !== query && (state.sessions.length || state.sessionCursor)) {
+      state.sessions = [];
+      state.sessionCursor = null;
+      renderSessions();
+    }
     let result;
     try {
-      result = await api("GET", "/api/session?" + q(params));
+      result = await api("GET", "/api/session?" + (paging ? q({ cursor }) : query));
     } catch (error) {
-      // The list on screen stays the newest one there is; More continues it.
-      if (!paging && listing === sessionListing) cursorListing = listing;
+      if (!paging && listing === sessionListing && cursorQuery === query) cursorListing = listing;
       throw error;
     }
-    if (listing !== sessionListing) return;
-    if (params.directory && params.directory !== state.dir) return;
+    if (listing !== sessionListing || q(sessionListParams()) !== query) return;
     // Two clicks on More fetch the same page; only the first one appends.
-    if (paging && params.cursor !== state.sessionCursor) return;
+    if (paging && cursor !== state.sessionCursor) return;
     state.sessions = paging ? state.sessions.concat(result.data) : result.data;
     state.sessionCursor = result.cursor && result.cursor.next;
     cursorListing = listing;
+    cursorQuery = query;
     const current = state.session && state.sessions.find((s) => s.id === state.sid);
     if (current && current.title !== state.session.title) {
       state.session.title = current.title;

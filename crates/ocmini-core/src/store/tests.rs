@@ -355,3 +355,23 @@ fn a_delete_fence_keeps_other_instances_out_of_the_tree_until_it_ends() {
         .contains("another instance"));
     other.create_session(&late).unwrap();
 }
+
+#[test]
+fn a_child_cannot_be_saved_after_its_parent_is_deleted() {
+    let root = crate::test_tempdir().unwrap();
+    let path = root.path().join("history.db");
+    let creating = Store::from_backend(SqliteBackend::open(&path, "creating").unwrap());
+    let deleting = Store::from_backend(SqliteBackend::open(&path, "deleting").unwrap());
+    let parent = Session::new("root", "/work");
+    creating.create_session(&parent).unwrap();
+    let mut child = Session::new("late child", "/work");
+    child.parent_id = Some(parent.id.clone());
+    let ids = std::slice::from_ref(&parent.id);
+    deleting.fence(ids).unwrap();
+    assert!(deleting.delete_session_checked(&parent.id, ids).unwrap());
+    assert!(creating
+        .create_session(&child)
+        .unwrap_err()
+        .contains("Parent session not found"));
+    deleting.unfence(ids);
+}

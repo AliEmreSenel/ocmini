@@ -467,15 +467,32 @@ impl Registry {
         count
     }
     pub fn start(&self, session: &Session, app: &crate::engine::App) -> Result<(), OperationError> {
-        self.start_inner(session, app, true).map(|_| ())
+        let mut entries = self.entries.lock().unwrap();
+        self.start_inner(&mut entries, session, app, true)
+            .map(|_| ())
     }
-    pub fn prepare(
+    pub fn create_session(
         &self,
         session: &mut Session,
         app: &crate::engine::App,
     ) -> Result<(), OperationError> {
-        session.sandbox = Some((*self.start_inner(session, app, false)?).clone());
-        Ok(())
+        let mut entries = self.entries.lock().unwrap();
+        let existing = entries.contains_key(&session.id);
+        session.sandbox = Some((*self.start_inner(&mut entries, session, app, false)?).clone());
+        let result = app.store.create_session(session);
+        // Keep preparation and insertion together in this registry. If the
+        // insert is refused, another attempt for the same ID must be able to
+        // prepare its own runner. An existing session still owns its entry.
+        let discarded = if result.is_err() && !existing {
+            entries.remove(&session.id)
+        } else {
+            None
+        };
+        drop(entries);
+        if let Some(runner) = discarded.and_then(|entry| entry.runner) {
+            runner.stop("Session creation failed");
+        }
+        result
     }
     fn verify_saved(
         entries: &HashMap<String, Entry>,
@@ -508,13 +525,13 @@ impl Registry {
     }
     fn start_inner(
         &self,
+        entries: &mut HashMap<String, Entry>,
         session: &Session,
         app: &crate::engine::App,
         persist: bool,
     ) -> Result<Arc<Value>, OperationError> {
-        let mut entries = self.entries.lock().unwrap();
         if entries.contains_key(&session.id) {
-            Self::verify_saved(&entries, &session.id, Some(session), app)?;
+            Self::verify_saved(entries, &session.id, Some(session), app)?;
             let entry = entries.get_mut(&session.id).unwrap();
             // An ancestor can have a frozen policy without having run yet.
             // Failed runners remain present and are never respawned.
@@ -534,7 +551,7 @@ impl Registry {
                 break None;
             };
             if let Some(entry) = entries.get(&parent) {
-                Self::verify_saved(&entries, &parent, None, app)?;
+                Self::verify_saved(entries, &parent, None, app)?;
                 break Some((entry.settings.clone(), entry.policy.clone()));
             }
             if parent == session.id || !seen.insert(parent.clone()) {

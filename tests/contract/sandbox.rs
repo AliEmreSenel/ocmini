@@ -1650,7 +1650,7 @@ async fn a_finished_job_in_a_sandbox_without_proc_is_reaped() {
 async fn background_stop_escalates_where_the_runner_cannot_see_proc() {
     // The shell exits on SIGTERM, but its worker ignores it. Without /proc
     // (read-only preset) the runner cannot watch the group, yet the stop must
-    // still reach the worker with SIGKILL before reporting the group gone.
+    // still reach the worker with SIGKILL.
     let provider = Provider::start(vec![
         tool_script(
             "bash",
@@ -1689,21 +1689,27 @@ async fn background_stop_escalates_where_the_runner_cannot_see_proc() {
         .as_i64()
         .expect("background pid");
     // Live members of the job's group, read from this side of the sandbox.
-    let members = || {
+    let group_id = pid.to_string();
+    let members = |worker_only: bool| {
         std::fs::read_dir("/proc")
             .unwrap()
             .flatten()
             .filter_map(|entry| std::fs::read_to_string(entry.path().join("stat")).ok())
             .filter(|stat| {
-                let rest = stat.rsplit_once(") ").map_or("", |(_, rest)| rest);
+                let Some((command, rest)) = stat.rsplit_once(") ") else {
+                    return false;
+                };
                 let mut fields = rest.split(' ');
                 let (state, group) = (fields.next(), fields.nth(1));
-                group == Some(pid.to_string().as_str()) && !matches!(state, Some("Z" | "X"))
+                group == Some(group_id.as_str())
+                    && !matches!(state, Some("Z" | "X"))
+                    && (!worker_only || command.ends_with(" (sleep"))
             })
             .count()
     };
     tokio::time::timeout(Duration::from_secs(3), async {
-        while members() < 2 {
+        // The exec into sleep happens after the worker sets SIGTERM to ignore.
+        while members(false) < 2 || members(true) == 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -1724,12 +1730,14 @@ async fn background_stop_escalates_where_the_runner_cannot_see_proc() {
         .unwrap();
     let stop = tool("stop_stubborn").await;
     assert_eq!(stop["state"]["status"], "completed", "{stop}");
-    let left = members();
-    if left > 0 {
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
-        }
+    assert_eq!(members(false), 0, "the stop left a worker running: {stop}");
+    let group_exited = stop["state"]["metadata"]["groupExited"].as_bool().unwrap();
+    if !group_exited {
+        // An orphan zombie in a container can keep the group ID visible to
+        // the runner even after every live member has stopped.
+        assert!(stop["state"]["output"]
+            .as_str()
+            .unwrap()
+            .contains("could not confirm"));
     }
-    assert_eq!(left, 0, "the stop left the worker running: {stop}");
-    assert_eq!(stop["state"]["metadata"]["groupExited"], true, "{stop}");
 }

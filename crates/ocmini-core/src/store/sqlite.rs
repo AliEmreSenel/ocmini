@@ -571,6 +571,14 @@ impl SqliteBackend {
         self.transaction(|tx| {
             // A creation hook can outlive the parent task's ownership claim.
             if let Some(parent) = &s.parent_id {
+                let exists: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1)",
+                    params![parent],
+                    |row| row.get(0),
+                )?;
+                if !exists {
+                    return Err(OperationError::not_found("Parent session not found"));
+                }
                 self.check_claim(tx, parent)?;
                 // A child joins its parent's tree. A tree being deleted, here
                 // or by the instance holding its lease, takes no new member:

@@ -303,13 +303,13 @@ pub async fn sandbox_jobs(app: &App, root: &Session) -> Result<usize, OperationE
     Ok(host)
 }
 
-fn prepare_sandbox(app: &App, session: &mut Session) -> Result<(), OperationError> {
+fn save_new_session(app: &App, session: &mut Session) -> Result<(), OperationError> {
     #[cfg(feature = "sandbox")]
-    return crate::blocking::run(|| app.sandbox.prepare(session, app));
+    return crate::blocking::run(|| app.sandbox.create_session(session, app));
     #[cfg(not(feature = "sandbox"))]
     {
         session.sandbox = Some(disabled_sandbox(app, session)?);
-        Ok(())
+        app.store.create_session(session)
     }
 }
 
@@ -414,8 +414,7 @@ pub async fn create(
         .input;
     apply_public_fields(&mut session, &input, true)?;
     validate_parent(&app, &session)?;
-    prepare_sandbox(&app, &mut session)?;
-    app.store.create_session(&session)?;
+    save_new_session(&app, &mut session)?;
     app.hooks
         .emit(event::Session::Created { info: &session }, &context);
     Ok(session)
