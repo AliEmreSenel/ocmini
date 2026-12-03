@@ -729,6 +729,23 @@ async fn fork_inner(
     Ok(session)
 }
 
+/// A session and its descendants, parents before children.
+fn tree(store: &Store, root: &Session) -> Result<Vec<Session>, OperationError> {
+    let mut sessions = vec![root.clone()];
+    let mut ids = std::collections::HashSet::from([root.id.clone()]);
+    let mut index = 0;
+    while index < sessions.len() {
+        for child in store.children(&sessions[index].id)? {
+            if !ids.insert(child.id.clone()) {
+                return Err("Session ancestry contains a cycle".into());
+            }
+            sessions.push(child);
+        }
+        index += 1;
+    }
+    Ok(sessions)
+}
+
 pub async fn delete(app: &App, session: &Session) -> Result<(), OperationError> {
     delete_inner(app, session, true, |_| async { Ok(()) }).await
 }
@@ -755,18 +772,7 @@ where
     F: FnOnce(Vec<String>) -> Fut,
     Fut: std::future::Future<Output = Result<(), OperationError>>,
 {
-    let mut sessions = vec![session.clone()];
-    let mut ids = std::collections::HashSet::from([session.id.clone()]);
-    let mut index = 0;
-    while index < sessions.len() {
-        for child in app.store.children(&sessions[index].id)? {
-            if !ids.insert(child.id.clone()) {
-                return Err("Session ancestry contains a cycle".into());
-            }
-            sessions.push(child);
-        }
-        index += 1;
-    }
+    let sessions = tree(&app.store, session)?;
     // Cascade vetoes all run before the transaction or process cleanup begins.
     if require_idle_before_hooks {
         for session in &sessions {
@@ -805,6 +811,21 @@ where
         }
     }
     let _fence = Unfence(&app.store, &id_list);
+    // No session joins a fenced tree. One that joined before the fence
+    // would make the delete fail after stopping work, so refuse it now,
+    // while nothing has been cancelled.
+    let mut fenced: Vec<_> = tree(&app.store, session)?
+        .into_iter()
+        .map(|session| session.id)
+        .collect();
+    let mut expected = id_list.clone();
+    fenced.sort();
+    expected.sort();
+    if fenced != expected {
+        return Err(OperationError::busy(
+            "Session descendants changed during delete hooks; retry deletion",
+        ));
+    }
     let settled = async {
         // Stopping can outlast a lease. Renew the fence as a drain renews
         // its own lease, so no other instance takes an idle session of the
@@ -816,10 +837,10 @@ where
         loop {
             tokio::select! {
                 stopped = &mut stopping => break stopped?,
-                _ = renew.tick() => app.store.fence(&id_list)?,
+                _ = renew.tick() => app.store.renew_fence(&id_list)?,
             }
         }
-        app.store.fence(&id_list)?;
+        app.store.renew_fence(&id_list)?;
         if !require_idle_before_hooks {
             for session in &sessions {
                 if app.store.is_busy(&session.id)? {

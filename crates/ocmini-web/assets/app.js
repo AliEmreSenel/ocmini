@@ -338,9 +338,13 @@
   // Each fresh listing (project, scope, search, filter) starts a generation;
   // a page that arrives after a newer listing started belongs to another list.
   let sessionListing = 0;
+  // The generation the cursor continues.
+  let cursorListing = 0;
   async function loadSessions(append = false) {
     const search = $("#session-search").value.trim();
     const paging = append && state.sessionCursor;
+    // While a newer listing loads, the cursor belongs to the list it replaces.
+    if (paging && cursorListing !== sessionListing) return;
     const listing = paging ? sessionListing : ++sessionListing;
     const params = paging
       ? { cursor: state.sessionCursor }
@@ -358,6 +362,7 @@
     if (paging && params.cursor !== state.sessionCursor) return;
     state.sessions = paging ? state.sessions.concat(result.data) : result.data;
     state.sessionCursor = result.cursor && result.cursor.next;
+    cursorListing = listing;
     const current = state.session && state.sessions.find((s) => s.id === state.sid);
     if (current && current.title !== state.session.title) {
       state.session.title = current.title;

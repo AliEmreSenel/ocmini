@@ -572,6 +572,20 @@ impl SqliteBackend {
             // A creation hook can outlive the parent task's ownership claim.
             if let Some(parent) = &s.parent_id {
                 self.check_claim(tx, parent)?;
+                // A child joins its parent's tree. A tree being deleted, here
+                // or by the instance holding its lease, takes no new member:
+                // the delete would fail after cancelling the tree's input.
+                if self.fenced.lock().unwrap().contains(parent) {
+                    return Err(OperationError::busy("Session is being deleted"));
+                }
+                let foreign: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM owner WHERE session_id=?1 AND instance_id<>?2 AND lease_expires>=?3)",
+                    params![parent, self.instance, now_ms()],
+                    |r| r.get(0),
+                )?;
+                if foreign {
+                    return Err(OperationError::busy("Session is busy in another instance"));
+                }
             }
             tx.execute(
                 "INSERT INTO session(id,json,time_created,time_updated,parent_id,directory) VALUES(?1,?2,?3,?4,?5,?6)",
@@ -732,11 +746,27 @@ impl SqliteBackend {
 
     /// Holds the leases of a session tree that is being deleted, so no other
     /// instance can claim it or admit input to it until the delete settles.
-    /// Refuses, taking nothing, if another live instance owns any of them.
-    /// Leases this process already holds, such as a local drain's, are
-    /// renewed; calling it again renews the whole fence.
+    /// Refuses, taking nothing, if another live instance owns any of them or
+    /// another delete here already fences one: only the delete that took a
+    /// fence may end it. Leases this process already holds, such as a local
+    /// drain's, are renewed.
     pub fn fence(&self, ids: &[String]) -> Result<(), OperationError> {
+        self.fence_with(ids, false)
+    }
+
+    /// Renews a fence this delete holds; see [`Self::fence`].
+    pub fn renew_fence(&self, ids: &[String]) -> Result<(), OperationError> {
+        self.fence_with(ids, true)
+    }
+
+    fn fence_with(&self, ids: &[String], renew: bool) -> Result<(), OperationError> {
         self.with_write(|connection| {
+            if !renew {
+                let fenced = self.fenced.lock().unwrap();
+                if ids.iter().any(|id| fenced.contains(id)) {
+                    return Err(OperationError::busy("Session is being deleted"));
+                }
+            }
             let tx = self.write_tx(connection)?;
             let now = now_ms();
             for id in ids {
@@ -1097,6 +1127,11 @@ impl SqliteBackend {
         message: &MessageWithParts,
     ) -> Result<bool, OperationError> {
         self.transaction(|tx| {
+            // Input a pending delete would discard is refused, here as by
+            // the fence's lease in every other instance.
+            if self.fenced.lock().unwrap().contains(&message.info.session_id) {
+                return Err(OperationError::busy("Session is being deleted"));
+            }
             let foreign_owner: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM owner WHERE session_id=?1 AND instance_id<>?2 AND lease_expires>=?3)",
             params![message.info.session_id, self.instance, now_ms()], |row| row.get(0),

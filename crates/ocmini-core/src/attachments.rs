@@ -79,7 +79,14 @@ pub fn base64_data_url(url: &str) -> Result<(String, String), String> {
             return Err("Attachment exceeds 20 MiB".into());
         }
         let mut buffer = [0u8; 3 * 1024];
-        for piece in data.as_bytes().chunks(4 * 1024) {
+        let mut pieces = data.as_bytes().chunks(4 * 1024).peekable();
+        while let Some(piece) = pieces.next() {
+            // Each piece is whole quads, so a piece decodes alone exactly
+            // as it does in place, except that padding may only end the
+            // last one.
+            if pieces.peek().is_some() && piece.contains(&b'=') {
+                return Err("Invalid attachment base64: padding before the end".into());
+            }
             base64::engine::general_purpose::STANDARD
                 .decode_slice(piece, &mut buffer)
                 .map_err(|e| format!("Invalid attachment base64: {e}"))?;
@@ -234,6 +241,16 @@ mod tests {
             String::from_utf8(broken).unwrap()
         );
         assert!(base64_data_url(&broken).unwrap_err().contains("Invalid"));
+        // Padding that ends a piece, with more data after it, is still
+        // padding in the middle.
+        let early = base64::engine::general_purpose::STANDARD.encode([0u8; 3070]);
+        assert_eq!(early.len(), 4096);
+        assert!(early.ends_with("=="));
+        let early = format!("data:image/png;base64,{early}AAAA");
+        assert!(base64::engine::general_purpose::STANDARD
+            .decode(early.split_once(',').unwrap().1)
+            .is_err());
+        assert!(base64_data_url(&early).unwrap_err().contains("padding"));
         let unpadded = format!("data:image/png;base64,{}", encoded.trim_end_matches('='));
         if unpadded.len() != url.len() {
             assert!(base64_data_url(&unpadded).is_err());

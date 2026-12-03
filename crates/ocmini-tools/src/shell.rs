@@ -296,8 +296,9 @@ struct BackgroundJob {
 #[cfg(unix)]
 impl BackgroundJob {
     /// Whether any process of the job remains: a worker can outlive the
-    /// shell that started it. Once the group is seen empty the shell is
-    /// reaped, and the group is never probed or signalled again.
+    /// shell that started it. Once the group is seen empty, or can no longer
+    /// be seen at all, the shell is reaped and the group is never probed or
+    /// signalled again.
     fn alive(&mut self) -> bool {
         if self.exit.is_none() {
             return true;
@@ -305,7 +306,7 @@ impl BackgroundJob {
         let Some(shell) = &mut self.held else {
             return false;
         };
-        if group_running(self.pid) {
+        if group_state(self.pid) == Group::Running {
             return true;
         }
         let _ = shell.try_wait();
@@ -459,13 +460,32 @@ fn signal_group(pid: u32, signal: libc::c_int) -> Result<(), std::io::Error> {
     }
 }
 
+/// What a probe of a process group can tell.
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Group {
+    /// A member other than a zombie runs.
+    Running,
+    /// No member runs.
+    Empty,
+    /// The group answers, but nothing here shows whether a member runs.
+    Unknown,
+}
+
 /// Whether any process in group `pgid` is still running. A killed descendant
 /// whose new parent never reaps it, such as PID 1 in many containers, stays a
-/// zombie that still answers `kill(-pgid, 0)` but holds no ports or files.
+/// zombie that still answers `kill(-pgid, 0)` but holds no ports or files;
+/// so does a held shell. Only a `/proc` that shows the group tells them
+/// from running members: without one (another PID namespace, a sandbox
+/// that hides it, or another OS), a group that answers is `Unknown`.
 #[cfg(unix)]
-fn group_running(pgid: u32) -> bool {
+fn group_state(pgid: u32) -> Group {
     if let Err(err) = signal_group(pgid, 0) {
-        return err.raw_os_error() != Some(libc::ESRCH);
+        return if err.raw_os_error() == Some(libc::ESRCH) {
+            Group::Empty
+        } else {
+            Group::Unknown
+        };
     }
     #[cfg(target_os = "linux")]
     if let Ok(entries) = std::fs::read_dir("/proc") {
@@ -492,15 +512,24 @@ fn group_running(pgid: u32) -> bool {
                 continue;
             }
             if !matches!(state, Some("Z" | "X")) {
-                return true;
+                return Group::Running;
             }
             members += 1;
         }
-        // No member found means this /proc does not show the group (another
-        // PID namespace): trust the signal probe instead.
-        return members == 0;
+        // No member found means this /proc does not show the group.
+        return if members == 0 {
+            Group::Unknown
+        } else {
+            Group::Empty
+        };
     }
-    true
+    Group::Unknown
+}
+
+/// Whether group `pgid` may still have a running member.
+#[cfg(all(test, unix))]
+fn group_running(pgid: u32) -> bool {
+    group_state(pgid) != Group::Empty
 }
 
 pub async fn stop_background(
@@ -1068,7 +1097,9 @@ pub async fn shell_background_with_description(
                     job.log = None;
                     job.exit = Some(code);
                     job.exited_at = Some(std::time::Instant::now());
-                    if group_running(pid) {
+                    // Hold the shell only while its group can be watched:
+                    // otherwise nothing would ever tell when to reap it.
+                    if group_state(pid) == Group::Running {
                         job.held = Some(child);
                         held = true;
                     } else if let Ok(Some(status)) = child.try_wait() {
@@ -1134,9 +1165,11 @@ pub async fn shell_background_with_description(
 pub fn tracked_background(pid: u32) -> bool {
     #[cfg(unix)]
     {
+        // A held shell is tracked too: it keeps its group's number reserved
+        // for the job, so no generic reaper may free it.
         lock_background()
             .iter()
-            .any(|job| job.pid == pid && job.exit.is_none())
+            .any(|job| job.pid == pid && (job.exit.is_none() || job.held.is_some()))
     }
     #[cfg(not(unix))]
     {
@@ -1605,6 +1638,8 @@ mod tests {
         } == 0
             && unsafe { info.si_pid() } == pid as i32;
         assert!(unreaped, "the exited shell is held");
+        // A runner's generic reaper must leave it alone too.
+        assert!(tracked_background(pid), "a held shell stays tracked");
         assert_eq!(running_jobs("orphan_owner"), 1);
         cancel_background_jobs("orphan_owner");
         tokio::time::timeout(Duration::from_secs(2), async {

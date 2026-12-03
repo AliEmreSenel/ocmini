@@ -264,6 +264,22 @@ async fn settings_edit_project_configuration_and_reject_invalid_results() {
         "a setting the commented file decides is edited there"
     );
     assert_eq!(std::fs::read_to_string(&jsonc).unwrap(), commented);
+
+    // A commented file that sets only the restart warning leaves the preset
+    // to the form. It is saved in the object form, which merges with the
+    // commented file's object instead of being replaced by it.
+    let commented = "{\n  // a comment\n  \"sandbox\": {\"restart_warning\": false}\n}\n";
+    std::fs::write(&jsonc, commented).unwrap();
+    let saved = json_of(patch(json!({"sandbox":"read-only"})).await.unwrap(), 200).await;
+    assert_eq!(
+        saved["files"]["project"]["locked"],
+        json!(["sandbox.restart_warning"])
+    );
+    assert_eq!(saved["sandbox"]["default"], "read-only", "{saved}");
+    assert_eq!(saved["sandbox"]["restartWarning"], false);
+    let written: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(written["sandbox"], json!({"preset":"read-only"}));
+    assert_eq!(std::fs::read_to_string(&jsonc).unwrap(), commented);
 }
 
 #[tokio::test]

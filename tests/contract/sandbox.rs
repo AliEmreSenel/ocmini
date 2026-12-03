@@ -1600,3 +1600,48 @@ async fn enabling_the_sandbox_stops_a_running_host_command() {
     provider.request().await;
     assert!(!server.directory.join("finished-on-host").exists());
 }
+
+#[tokio::test]
+async fn a_finished_job_in_a_sandbox_without_proc_is_reaped() {
+    // The read-only preset hides /proc, so the runner cannot see whether a
+    // finished shell's group still runs. It must reap the shell instead of
+    // holding it as a zombie that counts as running forever.
+    let provider = Provider::start(vec![
+        tool_script(
+            "bash",
+            json!({"command":"exit 0","background":true}),
+            "quick_job",
+        ),
+        text_script("Done", ""),
+    ])
+    .await;
+    let server = TestServer::start(&provider, json!({"sandbox":"read-only"})).await;
+    let sid = server.session(allow()).await;
+    server
+        .post(
+            &format!("/session/{sid}/message"),
+            &prompt("msg_quick_job", "Run it"),
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let messages = server.messages(&sid).await;
+    let part = messages
+        .iter()
+        .flat_map(|m| m["parts"].as_array().unwrap())
+        .find(|p| p["callID"] == "quick_job")
+        .unwrap();
+    let pid = part["state"]["metadata"]["pid"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("background pid: {part}"));
+    let reaped = tokio::time::timeout(Duration::from_secs(3), async {
+        while Path::new(&format!("/proc/{pid}")).exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .is_ok();
+    assert!(reaped, "the finished shell {pid} was left a zombie");
+}

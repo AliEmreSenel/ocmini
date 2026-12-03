@@ -316,6 +316,27 @@ fn a_delete_fence_keeps_other_instances_out_of_the_tree_until_it_ends() {
         other.admit(&request, &user).is_err(),
         "no admission inside a fence"
     );
+    // Deferred input that claims nothing is refused here too.
+    assert!(deleting
+        .admit(&request, &user)
+        .unwrap_err()
+        .contains("being deleted"));
+    // The tree takes no new member, from either instance.
+    for store in [&deleting, &other] {
+        let mut late = Session::new("late child", "/work");
+        late.parent_id = Some(parent.id.clone());
+        assert!(
+            store.create_session(&late).is_err(),
+            "no child joins a fence"
+        );
+    }
+    // An overlapping delete cannot take, and so cannot end, this fence; the
+    // delete holding it can renew it.
+    assert!(deleting
+        .fence(std::slice::from_ref(&child.id))
+        .unwrap_err()
+        .contains("being deleted"));
+    deleting.renew_fence(&ids).unwrap();
     // The local drain finishing keeps the lease for the delete.
     deleting.release(&child.id);
     assert!(!deleting.is_busy(&child.id).unwrap());
@@ -325,4 +346,12 @@ fn a_delete_fence_keeps_other_instances_out_of_the_tree_until_it_ends() {
     deleting.unfence(&ids);
     other.claim(&parent.id).unwrap();
     other.claim(&child.id).unwrap();
+    // A session another instance runs takes no child from here either.
+    let mut late = Session::new("late child", "/work");
+    late.parent_id = Some(parent.id.clone());
+    assert!(deleting
+        .create_session(&late)
+        .unwrap_err()
+        .contains("another instance"));
+    other.create_session(&late).unwrap();
 }

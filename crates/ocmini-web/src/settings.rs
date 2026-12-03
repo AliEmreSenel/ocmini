@@ -146,10 +146,15 @@ fn scope_files(scope: &str, directory: &str) -> Result<ScopeFiles> {
 /// Whether `over`, merged after the edited file, decides form field `key`,
 /// so an edit to the edited file would not take effect.
 fn decides(over: &Value, key: &str) -> bool {
-    // A preset is saved in its short string form, which any `sandbox`
-    // value merged after it replaces.
-    if key == "sandbox" && over.get("sandbox").is_some() {
-        return true;
+    // A preset merges into a `sandbox` object set after it, since the edit
+    // then keeps the object form (see `patch_config`); a short-form preset
+    // there replaces it.
+    if key == "sandbox" {
+        return match over.get("sandbox") {
+            None => false,
+            Some(Value::Object(sandbox)) => sandbox.contains_key("preset"),
+            Some(_) => true,
+        };
     }
     let mut value = over;
     for part in key.split('.') {
@@ -323,6 +328,13 @@ async fn patch_config(
             ),
         ));
     }
+    // A short-form preset here would be replaced by a `sandbox` object the
+    // commented file merges after it; the object form merges with it.
+    let object_form = body.set.keys().any(|key| key.starts_with("sandbox"))
+        && files
+            .over
+            .as_ref()
+            .is_some_and(|(_, over)| over.get("sandbox").is_some_and(Value::is_object));
     let path = changes::target(&files.path)?;
     let guards = locked(std::slice::from_ref(&path)).await?;
     let result = blocking(move || {
@@ -371,13 +383,22 @@ async fn patch_config(
                 }
             }
             set_path(object, &key, field);
-            // Keep the short form once only a preset remains.
-            if let Some(sandbox) = object.get("sandbox").and_then(Value::as_object) {
-                if sandbox.len() == 1 && sandbox.get("preset").is_some_and(Value::is_string) {
-                    let preset = sandbox["preset"].clone();
-                    object.insert("sandbox".into(), preset);
-                }
+        }
+        match object.get("sandbox") {
+            Some(Value::String(preset)) if object_form => {
+                let preset = preset.clone();
+                object.insert("sandbox".into(), json!({"preset": preset}));
             }
+            // Keep the short form once only a preset remains.
+            Some(Value::Object(sandbox))
+                if !object_form
+                    && sandbox.len() == 1
+                    && sandbox.get("preset").is_some_and(Value::is_string) =>
+            {
+                let preset = sandbox["preset"].clone();
+                object.insert("sandbox".into(), preset);
+            }
+            _ => {}
         }
         let text = serde_json::to_string_pretty(&value).expect("JSON") + "\n";
         let checked = Config::load_with_override(&directory, &path, &text).and_then(|config| {
@@ -531,13 +552,16 @@ mod tests {
             &json!({"compaction":{"auto":false}}),
             "compaction.prune"
         ));
-        // A string preset replaces the object holding the restart warning,
-        // and any sandbox value replaces a short-form preset.
+        // A string preset replaces the object holding the restart warning.
+        // A sandbox object decides the preset only when it sets one: an
+        // edited preset is then saved in the object form, which merges.
         assert!(decides(
             &json!({"sandbox":"off"}),
             "sandbox.restart_warning"
         ));
-        assert!(decides(
+        assert!(decides(&json!({"sandbox":"off"}), "sandbox"));
+        assert!(decides(&json!({"sandbox":{"preset":"off"}}), "sandbox"));
+        assert!(!decides(
             &json!({"sandbox":{"restart_warning":false}}),
             "sandbox"
         ));

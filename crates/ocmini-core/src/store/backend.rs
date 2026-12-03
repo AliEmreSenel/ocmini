@@ -314,6 +314,7 @@ storage {
     fn is_pending_message(&self, id: &str) -> Result<bool, OperationError>;
     fn is_undelivered(&self, id: &str) -> Result<bool, OperationError>;
     fn fence(&self, ids: &[String]) -> Result<(), OperationError>;
+    fn renew_fence(&self, ids: &[String]) -> Result<(), OperationError>;
     fn unfence(&self, ids: &[String]) -> ();
     fn last_user_info(&self, sid: &str) -> Result<Option<MessageInfo>, OperationError>;
     fn todos(&self, sid: &str) -> Result<Value, OperationError>;
