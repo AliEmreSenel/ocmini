@@ -1672,6 +1672,17 @@ mod tests {
         // A runner's generic reaper must leave it alone too.
         assert!(tracked_background(pid), "a held shell stays tracked");
         assert_eq!(running_jobs("orphan_owner"), 1);
+        {
+            let mut jobs = lock_background();
+            let now = std::time::Instant::now();
+            let job = jobs.iter_mut().find(|job| job.id == id).unwrap();
+            job.exited_at = Some(now - EXITED_JOB_TTL);
+            prune_exited(&mut jobs, now, EXITED_JOB_TTL);
+            assert!(
+                jobs.iter().any(|job| job.id == id),
+                "a live worker stays tracked past the shell's retention period"
+            );
+        }
         cancel_background_jobs("orphan_owner");
         tokio::time::timeout(Duration::from_secs(2), async {
             while group_running(pid) {
@@ -1682,9 +1693,9 @@ mod tests {
         .expect("cleanup must stop the surviving worker");
     }
 
-    #[tokio::test]
+    #[test]
     #[cfg(unix)]
-    async fn prune_exited_reclaims_only_expired_finished_jobs() {
+    fn prune_exited_reclaims_only_expired_finished_jobs() {
         let root = tempfile::tempdir().unwrap();
         let log_path = root.path().join("job.txt");
         std::fs::write(&log_path, "ok").unwrap();
@@ -1735,7 +1746,7 @@ mod tests {
                 started_at: now - Duration::from_secs(120),
                 started_ms: 0,
                 log: None,
-                path: log_path.clone(),
+                path: log_path,
                 identity,
                 exit: Some(Some(0)),
                 exited_at: Some(now - Duration::from_secs(120)),
@@ -1743,29 +1754,10 @@ mod tests {
                 stops: 0,
                 done: std::sync::Arc::new(tokio::sync::Notify::new()),
             },
-            // The shell exited long ago, but its process group (this test's
-            // own) still runs: the job stays reachable for stop and cleanup.
-            BackgroundJob {
-                session: "s".into(),
-                id: "orphaned".into(),
-                pid: unsafe { libc::getpgrp() } as u32,
-                command: "worker &".into(),
-                description: None,
-                started_at: now - Duration::from_secs(120),
-                started_ms: 0,
-                log: None,
-                path: log_path,
-                identity,
-                exit: Some(Some(0)),
-                exited_at: Some(now - Duration::from_secs(120)),
-                held: Some(tokio::process::Command::new("true").spawn().unwrap()),
-                stops: 0,
-                done: std::sync::Arc::new(tokio::sync::Notify::new()),
-            },
         ];
         prune_exited(&mut jobs, now, ttl);
         let kept: Vec<_> = jobs.iter().map(|job| job.id.as_str()).collect();
-        assert_eq!(kept, vec!["running", "recent", "orphaned"]);
+        assert_eq!(kept, vec!["running", "recent"]);
     }
 
     #[tokio::test]
