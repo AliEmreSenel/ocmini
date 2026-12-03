@@ -179,15 +179,36 @@ fn absolute(path: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Modification time and length identify the revision a client loaded, so a
-/// save can refuse to overwrite a change made by an agent or another editor.
+/// Identifies the revision a client loaded, so a save can refuse to overwrite
+/// a change made by an agent or another editor. Modification time and length
+/// alone miss a same-size write by a tool that restores the old timestamp;
+/// on Unix the status-change time and inode cannot be set back that way.
 fn version(meta: &std::fs::Metadata) -> String {
     let modified = meta
         .modified()
         .ok()
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |time| time.as_nanos());
-    format!("{modified:x}-{:x}", meta.len())
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!(
+            "{modified:x}-{:x}-{:x}.{:x}-{:x}",
+            meta.len(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+            meta.ino()
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let created = meta
+            .created()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |time| time.as_nanos());
+        format!("{modified:x}-{:x}-{created:x}", meta.len())
+    }
 }
 
 async fn blocking<T: Send + 'static>(
@@ -628,6 +649,26 @@ async fn remove(Json(body): Json<PathBody>) -> Result<StatusCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn a_same_size_write_with_a_restored_timestamp_changes_the_version() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("file.txt");
+        std::fs::write(&path, "aaaa").unwrap();
+        let before = std::fs::metadata(&path).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&path, "bbbb").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        assert_ne!(version(&before), version(&after));
+    }
     use axum::body::to_bytes;
     use axum::http::Request;
     use tower::ServiceExt;

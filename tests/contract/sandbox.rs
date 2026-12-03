@@ -1554,3 +1554,219 @@ async fn session_rules_apply_mid_turn_stop_jobs_and_switch_off_again() {
     assert_eq!(switched["effective"], "read-only");
     assert_eq!(switched["rules"], off["rules"]);
 }
+
+#[tokio::test]
+async fn enabling_the_sandbox_stops_a_running_host_command() {
+    let mut provider = Provider::start(vec![
+        tool_script(
+            "bash",
+            json!({"command":"touch started && sleep 30 && touch finished-on-host"}),
+            "host_command",
+        ),
+        text_script("Done", ""),
+    ])
+    .await;
+    let server = TestServer::start(&provider, json!({"sandbox":"off"})).await;
+    let sid = server.session(allow()).await;
+    server
+        .post(
+            &format!("/api/session/{sid}/prompt"),
+            &json!({"text":"Work"}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    provider.request().await;
+    let started = server.directory.join("started");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !started.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the host command started");
+    let response = server
+        .client
+        .put(format!("{}/web/api/session/{sid}/sandbox", server.url))
+        .json(&json!({"preset":"workspace-write"}))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    assert!(status.is_success(), "{}", response.text().await.unwrap());
+    // The turn continues only once the host command has been stopped.
+    provider.request().await;
+    assert!(!server.directory.join("finished-on-host").exists());
+}
+
+#[tokio::test]
+async fn a_finished_job_in_a_sandbox_without_proc_is_reaped() {
+    // The read-only preset hides /proc, so the runner cannot see whether a
+    // finished shell's group still runs. It must reap the shell instead of
+    // holding it as a zombie that counts as running forever.
+    let provider = Provider::start(vec![
+        tool_script(
+            "bash",
+            json!({"command":"exit 0","background":true}),
+            "quick_job",
+        ),
+        text_script("Done", ""),
+    ])
+    .await;
+    let server = TestServer::start(&provider, json!({"sandbox":"read-only"})).await;
+    let sid = server.session(allow()).await;
+    server
+        .post(
+            &format!("/session/{sid}/message"),
+            &prompt("msg_quick_job", "Run it"),
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let messages = server.messages(&sid).await;
+    let part = messages
+        .iter()
+        .flat_map(|m| m["parts"].as_array().unwrap())
+        .find(|p| p["callID"] == "quick_job")
+        .unwrap();
+    let pid = part["state"]["metadata"]["pid"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("background pid: {part}"));
+    let reaped = tokio::time::timeout(Duration::from_secs(3), async {
+        while Path::new(&format!("/proc/{pid}")).exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .is_ok();
+    assert!(reaped, "the finished shell {pid} was left a zombie");
+}
+
+#[tokio::test]
+async fn background_stop_escalates_where_the_runner_cannot_see_proc() {
+    check_read_only_background_stop("sh -c 'trap \"\" TERM; exec sleep 30' & wait", Some(2)).await;
+}
+
+#[tokio::test]
+async fn background_stop_reaches_a_worker_after_its_shell_exits_without_proc() {
+    check_read_only_background_stop("sh -c 'trap \"\" TERM; exec sleep 30' & exit 0", Some(1))
+        .await;
+}
+
+#[tokio::test]
+async fn background_cleanup_reaps_the_shell_when_an_uninspectable_worker_closes_its_marker() {
+    check_read_only_background_stop(
+        "bash -c 'for ((fd=3; fd<64; fd++)); do exec {fd}>&-; done; exec sleep 30' & exit 0",
+        None,
+    )
+    .await;
+}
+
+async fn check_read_only_background_stop(command: &str, live_before_stop: Option<usize>) {
+    let provider = Provider::start(vec![
+        tool_script(
+            "bash",
+            json!({"command":command,"background":true}),
+            "stubborn_job",
+        ),
+        text_script("Started", ""),
+    ])
+    .await;
+    let server = TestServer::start(&provider, json!({"sandbox":"read-only"})).await;
+    let sid = server.session(allow()).await;
+    let send = |id: &'static str| {
+        server
+            .post(&format!("/session/{sid}/message"), &prompt(id, "Go"))
+            .send()
+    };
+    send("msg_start_stubborn")
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let tool = |call: &'static str| {
+        let server = &server;
+        let sid = sid.clone();
+        async move {
+            server
+                .messages(&sid)
+                .await
+                .iter()
+                .flat_map(|m| m["parts"].as_array().unwrap().clone())
+                .find(|p| p["callID"] == call)
+                .unwrap()
+        }
+    };
+    let pid = tool("stubborn_job").await["state"]["metadata"]["pid"]
+        .as_i64()
+        .expect("background pid");
+    // Live members of the job's group, read from this side of the sandbox.
+    let group_id = pid.to_string();
+    let members = |worker_only: bool| {
+        std::fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| std::fs::read_to_string(entry.path().join("stat")).ok())
+            .filter(|stat| {
+                let Some((command, rest)) = stat.rsplit_once(") ") else {
+                    return false;
+                };
+                let mut fields = rest.split(' ');
+                let (state, group) = (fields.next(), fields.nth(1));
+                group == Some(group_id.as_str())
+                    && !matches!(state, Some("Z" | "X"))
+                    && (!worker_only || command.ends_with(" (sleep"))
+            })
+            .count()
+    };
+    let Some(expected) = live_before_stop else {
+        // The last marker writer is gone while the worker is still alive.
+        // Before it reaps the shell the runner must clean up the group.
+        let leader = format!("/proc/{pid}");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while Path::new(&leader).exists() || members(false) != 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the shell and worker should both exit when the marker closes");
+        return;
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        // The exec into sleep happens after the worker sets SIGTERM to ignore.
+        while members(false) != expected || members(true) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the worker is running in the expected group");
+    provider
+        .push(tool_script(
+            "background_stop",
+            json!({"pid":pid}),
+            "stop_stubborn",
+        ))
+        .await;
+    provider.push(text_script("Stopped", "")).await;
+    send("msg_stop_stubborn")
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let stop = tool("stop_stubborn").await;
+    assert_eq!(stop["state"]["status"], "completed", "{stop}");
+    assert_eq!(members(false), 0, "the stop left a worker running: {stop}");
+    let group_exited = stop["state"]["metadata"]["groupExited"].as_bool().unwrap();
+    if !group_exited {
+        // An orphan zombie in a container can keep the group ID visible to
+        // the runner even after every live member has stopped.
+        assert!(stop["state"]["output"]
+            .as_str()
+            .unwrap()
+            .contains("could not confirm"));
+    }
+}

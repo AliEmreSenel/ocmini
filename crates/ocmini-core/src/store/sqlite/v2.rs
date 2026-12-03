@@ -1,19 +1,27 @@
 use super::*;
 
+const V2_HISTORY: &str = "FROM message m LEFT JOIN inbox i ON i.message_id=m.id AND i.started=0
+    WHERE m.session_id=?1 AND i.message_id IS NULL
+    AND coalesce(json_extract(m.json,'$.ocminiV2Cancelled'),0)=0
+    AND coalesce(json_extract(m.json,'$.command'),'')!='__ocmini_compact'";
+
+// The watcher only compares history heads once the session is idle. No parts
+// or session configuration are loaded. The role check excludes legacy rows
+// that v2's message projection skips.
+static V2_HISTORY_STATUS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "SELECT busy, CASE WHEN NOT busy THEN (
+        SELECT m.id {V2_HISTORY}
+        AND (m.role IN ('user','assistant') OR json_type(m.json,'$.ocminiV2')='object'
+             OR json_extract(m.json,'$.summary')=1 OR json_extract(m.json,'$.agent')='compaction')
+        ORDER BY m.rowid DESC LIMIT 1
+    ) END FROM session WHERE id=?1"
+    )
+});
+
 impl SqliteBackend {
     pub fn v2_state(&self, sid: &str) -> Result<Value, OperationError> {
-        self.with_read(|c| {
-            let raw: Option<String> = c
-                .query_row(
-                    "SELECT json FROM v2_state WHERE session_id=?1",
-                    [sid],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            raw.map(|raw| serde_json::from_str(&raw).map_err(data_error))
-                .transpose()
-                .map(|v| v.unwrap_or_else(|| json!({})))
-        })
+        self.with_read(|c| read_state(c, sid))
     }
     pub fn v2_enabled(&self, sid: &str) -> Result<bool, OperationError> {
         self.with_read(|c| {
@@ -106,13 +114,24 @@ impl SqliteBackend {
             revert_history(tx, sid, boundary, None)
         })
     }
-    pub fn v2_move(&self, sid: &str, directory: &str) -> Result<(), OperationError> {
-        self.mutate_session(sid, |session| {
-            session.directory = directory.into();
-            session.path = directory.into();
-            Ok(true)
-        })?
-        .ok_or_else(|| OperationError::not_found("Session not found"))?;
+    /// Relocates the session and records the transition in its history in
+    /// one commit.
+    pub fn v2_move(
+        &self,
+        sid: &str,
+        directory: &str,
+        record: &MessageWithParts,
+    ) -> Result<(), OperationError> {
+        self.transaction(|tx| {
+            self.check_claim(tx, sid)?;
+            super::mutate_session_tx(tx, sid, |session| {
+                session.directory = directory.into();
+                session.path = directory.into();
+                Ok(true)
+            })?
+            .ok_or_else(|| OperationError::not_found("Session not found"))?;
+            save_message(tx, record)
+        })?;
         self.scopes.lock().unwrap().remove(sid);
         Ok(())
     }
@@ -135,12 +154,37 @@ impl SqliteBackend {
             })
             .unwrap_or_default())
     }
+    pub fn v2_history_status(
+        &self,
+        sid: &str,
+    ) -> Result<Option<(bool, Option<String>)>, OperationError> {
+        self.with_read(|c| {
+            c.prepare_cached(&V2_HISTORY_STATUS)?
+                .query_row([sid], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()
+                .map_err(Into::into)
+        })
+    }
+
     pub fn v2_page(
         &self,
         sid: &str,
         after: Option<i64>,
         descending: bool,
         limit: usize,
+    ) -> Result<Vec<(i64, MessageWithParts)>, OperationError> {
+        self.v2_page_of(sid, after, descending, limit, None)
+    }
+    /// A page of public history. With `kind`, only rows of that record type
+    /// get their parts: the others are returned as headers, so a filtered
+    /// read does not load the text, tool output and media it will discard.
+    pub fn v2_page_of(
+        &self,
+        sid: &str,
+        after: Option<i64>,
+        descending: bool,
+        limit: usize,
+        kind: Option<&str>,
     ) -> Result<Vec<(i64, MessageWithParts)>, OperationError> {
         self.with_read(|c| {
             let tx = c.unchecked_transaction()?;
@@ -155,7 +199,7 @@ impl SqliteBackend {
                 "AND ?2 IS NULL"
             };
             let sql = format!(
-                "SELECT m.rowid,m.id,m.json FROM message m LEFT JOIN inbox i ON i.message_id=m.id AND i.started=0 WHERE m.session_id=?1 AND i.message_id IS NULL AND coalesce(json_extract(m.json,'$.ocminiV2Cancelled'),0)=0 AND coalesce(json_extract(m.json,'$.command'),'')!='__ocmini_compact' {after_clause} ORDER BY m.rowid {direction} LIMIT ?3"
+                "SELECT m.rowid,m.id,m.json {V2_HISTORY} {after_clause} ORDER BY m.rowid {direction} LIMIT ?3"
             );
             let mut q = tx.prepare(&sql)?;
             let rows = q.query_map(
@@ -185,7 +229,26 @@ impl SqliteBackend {
                 });
             }
             drop(q);
-            attach_parts(&tx, sid, &ids, &mut messages)?;
+            match kind {
+                None => attach_parts(&tx, sid, &ids, &mut messages)?,
+                Some(kind) => {
+                    let wanted: Vec<usize> = (0..messages.len())
+                        .filter(|&n| crate::v2::wire::message_type(&messages[n].info) == Some(kind))
+                        .collect();
+                    let ids: Vec<String> = wanted.iter().map(|&n| ids[n].clone()).collect();
+                    let mut selected: Vec<MessageWithParts> = wanted
+                        .iter()
+                        .map(|&n| MessageWithParts {
+                            info: messages[n].info.clone(),
+                            parts: Vec::new(),
+                        })
+                        .collect();
+                    attach_parts(&tx, sid, &ids, &mut selected)?;
+                    for (n, message) in wanted.into_iter().zip(selected) {
+                        messages[n].parts = message.parts;
+                    }
+                }
+            }
             tx.commit()?;
             Ok(seqs.into_iter().zip(messages).collect())
         })
@@ -304,8 +367,10 @@ pub(super) fn revert_history(
             )
             .optional()?
             .ok_or_else(|| OperationError::not_found("Revert message not found"))?;
+        // Pending input is not history yet: it survives the rewind and is
+        // delivered after it, at its own delivery position.
         tx.execute(
-            "DELETE FROM message WHERE session_id=?1 AND rowid>=?2 AND (?3 IS NULL OR id<>?3)",
+            "DELETE FROM message WHERE session_id=?1 AND rowid>=?2 AND (?3 IS NULL OR id<>?3) AND id NOT IN (SELECT message_id FROM inbox WHERE session_id=?1 AND started=0)",
             params![sid, row, keep],
         )?;
         for table in [
@@ -324,27 +389,30 @@ pub(super) fn revert_history(
     Ok(())
 }
 
-fn update_state(
+pub(super) fn update_state(
     tx: &rusqlite::Transaction<'_>,
     sid: &str,
     patch: &Value,
 ) -> Result<Value, OperationError> {
-    let raw: Option<String> = tx
+    let mut state = read_state(tx, sid)?;
+    for (key, value) in patch.as_object().ok_or("Invalid session state")? {
+        state[key] = value.clone();
+    }
+    if tx.execute("INSERT INTO v2_state(session_id,json) SELECT ?1,?2 FROM session WHERE id=?1 ON CONFLICT(session_id) DO UPDATE SET json=excluded.json",params![sid,state.to_string()])? == 0 { return Err(OperationError::not_found("Session not found")); }
+    Ok(state)
+}
+
+pub(super) fn read_state(connection: &Connection, sid: &str) -> Result<Value, OperationError> {
+    let raw: Option<String> = connection
         .query_row(
             "SELECT json FROM v2_state WHERE session_id=?1",
             [sid],
             |r| r.get(0),
         )
         .optional()?;
-    let mut state: Value = raw
-        .map(|raw| serde_json::from_str(&raw).map_err(data_error))
-        .transpose()?
-        .unwrap_or_else(|| json!({}));
-    for (key, value) in patch.as_object().ok_or("Invalid session state")? {
-        state[key] = value.clone();
-    }
-    if tx.execute("INSERT INTO v2_state(session_id,json) SELECT ?1,?2 FROM session WHERE id=?1 ON CONFLICT(session_id) DO UPDATE SET json=excluded.json",params![sid,state.to_string()])? == 0 { return Err(OperationError::not_found("Session not found")); }
-    Ok(state)
+    raw.map(|raw| serde_json::from_str(&raw).map_err(data_error))
+        .transpose()
+        .map(|v| v.unwrap_or_else(|| json!({})))
 }
 
 #[cfg(test)]
@@ -478,6 +546,11 @@ mod tests {
         assert!(
             page_plan.contains("msg_sid_rowid") && !page_plan.contains("TEMP B-TREE"),
             "v2_page plan: {page_plan}"
+        );
+        let watch_plan = explain(&V2_HISTORY_STATUS.replace("?1", "'s'"));
+        assert!(
+            watch_plan.contains("msg_sid_rowid") && !watch_plan.contains("TEMP B-TREE"),
+            "history watcher plan: {watch_plan}"
         );
         let dir_plan = explain("SELECT s.json,coalesce(v.json,'{}') FROM session s LEFT JOIN v2_state v ON v.session_id=s.id WHERE s.directory='/tmp' AND (s.time_updated,s.id) < (100,'z') ORDER BY s.time_updated DESC,s.id DESC LIMIT 10");
         assert!(

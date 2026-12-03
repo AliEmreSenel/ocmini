@@ -27,6 +27,7 @@ impl From<OperationError> for Error {
             }
             FailureKind::NotFound => (StatusCode::NOT_FOUND, "NotFoundError"),
             FailureKind::Busy => (StatusCode::CONFLICT, "SessionBusyError"),
+            FailureKind::Conflict => (StatusCode::CONFLICT, "ConflictError"),
             FailureKind::HookReentry => (StatusCode::CONFLICT, "HookReentryError"),
             _ => (StatusCode::INTERNAL_SERVER_ERROR, "UnknownError"),
         };
@@ -77,6 +78,39 @@ fn data(value: Value) -> Json<Value> {
 }
 fn located(directory: &str, value: Value) -> Json<Value> {
     Json(json!({"location":{"directory":directory},"data":value}))
+}
+/// A JSON request body whose rejections use the tagged v2 error shape that
+/// typed clients decode, instead of axum's plain-text responses.
+struct Body(Value);
+fn body_rejection(rejection: axum::extract::rejection::JsonRejection) -> Error {
+    Error {
+        status: rejection.status(),
+        value: json!({"_tag":"InvalidRequestError","message":rejection.body_text()}),
+    }
+}
+impl<S: Send + Sync> axum::extract::FromRequest<S> for Body {
+    type Rejection = Error;
+    async fn from_request(
+        request: axum::extract::Request,
+        state: &S,
+    ) -> std::result::Result<Self, Error> {
+        <Json<Value> as axum::extract::FromRequest<S>>::from_request(request, state)
+            .await
+            .map(|Json(value)| Self(value))
+            .map_err(body_rejection)
+    }
+}
+impl<S: Send + Sync> axum::extract::OptionalFromRequest<S> for Body {
+    type Rejection = Error;
+    async fn from_request(
+        request: axum::extract::Request,
+        state: &S,
+    ) -> std::result::Result<Option<Self>, Error> {
+        <Json<Value> as axum::extract::OptionalFromRequest<S>>::from_request(request, state)
+            .await
+            .map(|value| value.map(|Json(value)| Self(value)))
+            .map_err(body_rejection)
+    }
 }
 // The official Effect client encodes omitted optional payload fields as null.
 fn optional<'a>(body: &'a Value, key: &str) -> Option<&'a Value> {
@@ -460,7 +494,7 @@ fn agent_available(cfg: &Config, agent: &str) -> bool {
     ["build", "plan", "general", "explore"].contains(&agent) || cfg.agent.contains_key(agent)
 }
 
-async fn create(State(st): State<AppState>, Json(body): Json<Value>) -> Result<Json<Value>> {
+async fn create(State(st): State<AppState>, Body(body): Body) -> Result<Json<Value>> {
     if !body.is_object() {
         return Err(invalid("Session body must be an object"));
     }
@@ -473,7 +507,17 @@ async fn create(State(st): State<AppState>, Json(body): Json<Value>) -> Result<J
     let dir = if let Some(parent) = parent {
         required(&st, parent)?.directory
     } else {
-        crate::sessions::directory(body["location"]["directory"].as_str().unwrap_or("."))?
+        let directory = match optional(&body, "location") {
+            None => None,
+            Some(location) if location.is_object() => optional(location, "directory")
+                .map(|v| {
+                    v.as_str()
+                        .ok_or_else(|| invalid("location.directory must be a string"))
+                })
+                .transpose()?,
+            Some(_) => return Err(invalid("location must be an object")),
+        };
+        crate::sessions::directory(directory.unwrap_or("."))?
     };
     let title = optional(&body, "title")
         .map(|v| v.as_str().ok_or_else(|| invalid("title must be a string")))
@@ -481,22 +525,38 @@ async fn create(State(st): State<AppState>, Json(body): Json<Value>) -> Result<J
     let agent = optional(&body, "agent")
         .map(|v| v.as_str().ok_or_else(|| invalid("agent must be a string")))
         .transpose()?;
+    let cfg = Config::load_for(&dir).map_err(OperationError::invalid)?;
     if let Some(agent) = agent {
-        let cfg = Config::load_for(&dir).map_err(OperationError::invalid)?;
         if !agent_available(&cfg, agent) {
             return Err(invalid("Unknown agent"));
         }
     }
+    // Without an explicit choice the session starts on the directory's
+    // configured default agent, as a prompt without a selection would.
+    let agent = agent
+        .or_else(|| cfg.extra.get("default_agent").and_then(Value::as_str))
+        .unwrap_or("build")
+        .to_owned();
     let mut s = Session::new(title.unwrap_or("New session"), &dir);
     s.parent_id = parent.map(str::to_owned);
+    // The session's initial selections, for a new session and for a retry
+    // that completes one whose creation stopped before they were stored.
+    let mut initial = json!({"agent": agent});
+    if let Some(model) = optional(&body, "model") {
+        wire::model_in(model)?;
+        initial["model"] = model.clone();
+    }
     if let Some(id) = optional(&body, "id") {
         let id = id
             .as_str()
             .filter(|s| s.starts_with("ses_"))
             .ok_or_else(|| invalid("Invalid session id"))?;
         if let Some(existing) = st.app.store.get_session(id)? {
-            st.app.v2.enable(id)?;
-            return Ok(data(wire::session(&existing, &st.app.store.v2_state(id)?)));
+            let mut state = st.app.store.v2_state(id)?;
+            if state.get("agent").is_none() {
+                state = st.app.store.v2_update(id, &initial)?;
+            }
+            return Ok(data(wire::session(&existing, &state)));
         }
         s.id = id.into();
     }
@@ -516,16 +576,8 @@ async fn create(State(st): State<AppState>, Json(body): Json<Value>) -> Result<J
     s.permission = optional(&body, "permissions")
         .map(wire::rules)
         .transpose()?;
-    if let Some(model) = optional(&body, "model") {
-        wire::model_in(model)?;
-    }
     let s = crate::sessions::create(&st.app, s, optional(&body, "metadata")).await?;
-    st.app.v2.enable(&s.id)?;
-    let mut state = json!({"agent": agent.unwrap_or("build")});
-    if let Some(model) = optional(&body, "model") {
-        state["model"] = model.clone();
-    }
-    let state = st.app.store.v2_update(&s.id, &state)?;
+    let state = st.app.store.v2_update(&s.id, &initial)?;
     let mut event = json!({"sessionID":s.id,"projectID":s.project_id,"slug":s.slug,"version":crate::OPENCODE_COMPAT_VERSION,"location":{"directory":s.directory},"title":s.title,"agent":state["agent"]});
     if let Some(model) = state.get("model") {
         event["model"] = model.clone();
@@ -554,7 +606,7 @@ async fn active(State(st): State<AppState>) -> Json<Value> {
 async fn update(
     State(st): State<AppState>,
     Path(sid): Path<String>,
-    Json(body): Json<Value>,
+    Body(body): Body,
 ) -> Result<StatusCode> {
     if !body.is_object() {
         return Err(invalid("Session patch must be an object"));
@@ -586,15 +638,27 @@ async fn remove(State(st): State<AppState>, Path(sid): Path<String>) -> Result<S
     let session = required(&st, &sid)?;
     let st_stop = st.clone();
     crate::sessions::delete_stopping(&st.app, &session, move |ids| async move {
+        // The tree's leases are already held (see sessions::delete), so no
+        // other instance can start work in it while this stops local work.
         for id in &ids {
             st_stop.engine.abort(id);
         }
-        for id in ids.into_iter().rev() {
-            // Runtime cancellation owns tool cleanup; do not erase active effects.
-            st_stop.engine.wait_idle(&id).await;
-            for pending in st_stop.app.store.v2_inbox(&id)? {
+        // Runtime cancellation owns tool cleanup; do not erase active effects.
+        for id in ids.iter().rev() {
+            st_stop.engine.wait_idle(id).await;
+        }
+        // Work still running belongs to another instance. Refuse before
+        // touching any of the tree's queued input, so a rejected delete
+        // leaves every acknowledged prompt in place.
+        for id in &ids {
+            if st_stop.app.store.is_busy(id)? {
+                return Err(OperationError::busy("Session or a child session is busy"));
+            }
+        }
+        for id in ids.iter().rev() {
+            for pending in st_stop.app.store.v2_inbox(id)? {
                 if let Some(mid) = pending["id"].as_str() {
-                    st_stop.app.store.v2_cancel_input(&id, mid)?;
+                    st_stop.app.store.v2_cancel_input(id, mid)?;
                 }
             }
         }
@@ -606,7 +670,7 @@ async fn remove(State(st): State<AppState>, Path(sid): Path<String>) -> Result<S
 async fn select_model(
     State(st): State<AppState>,
     Path(sid): Path<String>,
-    Json(body): Json<Value>,
+    Body(body): Body,
 ) -> Result<StatusCode> {
     required(&st, &sid)?;
     wire::model_in(&body["model"])?;
@@ -626,7 +690,7 @@ async fn select_model(
 async fn select_agent(
     State(st): State<AppState>,
     Path(sid): Path<String>,
-    Json(body): Json<Value>,
+    Body(body): Body,
 ) -> Result<StatusCode> {
     let s = required(&st, &sid)?;
     let agent = wire::string(&body, "agent")?;
@@ -709,14 +773,14 @@ async fn submit(st: &AppState, sid: &str, body: &Value, kind: &str) -> Result<Js
                 crate::blocking::run(|| crate::attachments::from_file(&path))
                     .map_err(OperationError::invalid)?
                     .part()
+            } else if uri.starts_with("data:") {
+                let (mime, url) =
+                    crate::attachments::base64_data_url(uri).map_err(OperationError::invalid)?;
+                json!({"type":"file","url":url,"filename":name,"mime":mime})
             } else {
-                let mime = uri
-                    .strip_prefix("data:")
-                    .and_then(|s| s.split_once(','))
-                    .map(|(meta, _)| meta.split(';').next().unwrap_or_default().trim())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("application/octet-stream");
-                json!({"type":"file","url":uri,"filename":name,"mime":mime})
+                // A v2 receipt carries every file inline; a remote URI has no
+                // bytes to carry, so it is refused rather than dropped later.
+                return Err(invalid("Attachment URI must use file: or data:"));
             };
             part["filename"] = json!(name);
             parts.push(part);
@@ -779,21 +843,21 @@ fn staged_revert(st: &AppState, sid: &str) -> Result<Option<String>> {
 async fn prompt(
     State(st): State<AppState>,
     Path(sid): Path<String>,
-    Json(body): Json<Value>,
+    Body(body): Body,
 ) -> Result<Json<Value>> {
     submit(&st, &sid, &body, "user").await
 }
 async fn synthetic(
     State(st): State<AppState>,
     Path(sid): Path<String>,
-    Json(body): Json<Value>,
+    Body(body): Body,
 ) -> Result<Json<Value>> {
     submit(&st, &sid, &body, "synthetic").await
 }
 async fn command(
     State(st): State<AppState>,
     Path(sid): Path<String>,
-    Json(body): Json<Value>,
+    Body(body): Body,
 ) -> Result<StatusCode> {
     if !body.is_object() {
         return Err(invalid("Command body must be an object"));
@@ -837,10 +901,28 @@ async fn control(
     payload: Value,
 ) -> Result<Json<Value>> {
     required(st, sid)?;
-    let id = body["id"]
-        .as_str()
+    let id = optional(body, "id")
+        .map(|v| v.as_str().ok_or_else(|| invalid("id must be a string")))
+        .transpose()?
         .map(str::to_owned)
         .unwrap_or_else(|| hex_id("msg_"));
+    // A retried control returns its own receipt; an ID that belongs to any
+    // other input is a conflict, not a successful duplicate.
+    if let Some(existing) = st.app.store.message(sid, &id)? {
+        if existing.info.role != "user"
+            || existing
+                .info
+                .extra
+                .get("ocminiV2Input")
+                .is_none_or(|v| v["kind"] != kind)
+        {
+            return Err(Error {
+                status: StatusCode::CONFLICT,
+                value: json!({"_tag":"ConflictError","message":"Inbox id belongs to another message type"}),
+            });
+        }
+        return Ok(data(wire::receipt(sid, &existing)?));
+    }
     let request = PromptRequest {
         message_id: Some(id.clone()),
         parts: vec![match body["ocminiFocus"]
@@ -865,7 +947,7 @@ async fn control(
 async fn compact(
     State(st): State<AppState>,
     Path(sid): Path<String>,
-    body: Option<Json<Value>>,
+    body: Option<Body>,
 ) -> Result<Json<Value>> {
     let body = body.map(|b| b.0).unwrap_or_else(|| json!({}));
     if optional(&body, "ocminiFocus").is_some_and(|v| !v.is_string()) {
@@ -876,7 +958,7 @@ async fn compact(
 async fn relocate(
     State(st): State<AppState>,
     Path(sid): Path<String>,
-    Json(body): Json<Value>,
+    Body(body): Body,
 ) -> Result<StatusCode> {
     let dir = crate::sessions::directory(wire::string(&body, "directory")?)?;
     let _ = control(
@@ -933,7 +1015,7 @@ async fn inbox(State(st): State<AppState>, Path(sid): Path<String>) -> Result<Js
 async fn update_input(
     State(st): State<AppState>,
     Path((sid, id)): Path<(String, String)>,
-    Json(body): Json<Value>,
+    Body(body): Body,
 ) -> Result<StatusCode> {
     let session = required(&st, &sid)?;
     let delivery = wire::string(&body, "delivery")?;
@@ -1055,7 +1137,10 @@ async fn messages(
     let mut more = false;
     let mut scan_after = after;
     loop {
-        let rows = st.app.store.v2_page(&sid, scan_after, descending, limit)?;
+        let rows =
+            st.app
+                .store
+                .v2_page_of(&sid, scan_after, descending, limit, filter_type.as_deref())?;
         let fetched_more = rows.len() > limit;
         let page_len = rows.len();
         for (seq, m) in rows {
@@ -1105,6 +1190,10 @@ async fn message_get(
     Path((sid, mid)): Path<(String, String)>,
 ) -> Result<Json<Value>> {
     required(&st, &sid)?;
+    // Pending input is excluded from history until execution takes it.
+    if st.app.store.is_undelivered(&mid)? {
+        return Err(missing("MessageNotFoundError", &sid, "messageID", &mid));
+    }
     let projected = st
         .app
         .store
@@ -1137,34 +1226,20 @@ async fn session_context(
         .collect();
     Ok(data(json!(projected)))
 }
-fn last_public_message_id(st: &AppState, sid: &str) -> Result<Option<String>> {
-    let pending: std::collections::HashSet<String> = st
-        .app
-        .store
-        .v2_inbox(sid)?
-        .into_iter()
-        .filter_map(|item| item["id"].as_str().map(str::to_owned))
-        .collect();
-    let mut scan_after = None;
-    loop {
-        let rows = st.app.store.v2_page(sid, scan_after, true, 50)?;
-        let fetched_more = rows.len() > 50;
-        let page_len = rows.len();
-        for (seq, m) in rows {
-            scan_after = Some(seq);
-            if !pending.contains(&m.info.id) && wire::message(&m).is_some() {
-                return Ok(Some(m.info.id));
-            }
-        }
-        if !fetched_more || page_len == 0 {
-            return Ok(None);
-        }
-    }
+/// Whether `id` is a message of `sid` that public history shows.
+fn public_message(st: &AppState, sid: &str, id: &str) -> Result<bool> {
+    Ok(!st.app.store.is_undelivered(id)?
+        && st
+            .app
+            .store
+            .message(sid, id)?
+            .and_then(|m| wire::message(&m))
+            .is_some())
 }
 async fn fork(
     State(st): State<AppState>,
     Path(sid): Path<String>,
-    body: Option<Json<Value>>,
+    body: Option<Body>,
 ) -> Result<Json<Value>> {
     let s = required(&st, &sid)?;
     let body = body.map(|b| b.0).unwrap_or_else(|| json!({}));
@@ -1174,31 +1249,31 @@ async fn fork(
     let before = optional(&body, "before")
         .map(|v| v.as_str().ok_or_else(|| invalid("before must be a string")))
         .transpose()?;
+    // The boundary must be a message the copied history shows: not pending
+    // input, and not retracted input either.
+    if let Some(id) = before {
+        if !public_message(&st, &sid, id)? {
+            return Err(missing("MessageNotFoundError", &sid, "messageID", id));
+        }
+    }
     let fork = crate::sessions::fork_v2(&st.app, &s, before).await?;
-    st.app.v2.enable(&fork.id)?;
-    let mut state = st.app.store.v2_state(&sid)?;
-    state.as_object_mut().unwrap().remove("revert");
-    state.as_object_mut().unwrap().remove("outcome");
-    state.as_object_mut().unwrap().remove("busy");
-    state.as_object_mut().unwrap().remove("idle");
-    let boundary_id = match before {
-        Some(id) => id.to_owned(),
-        None => last_public_message_id(&st, &sid)?.unwrap_or_default(),
-    };
-    state["fork"] = json!({"sessionID":sid,"boundary":{"type":if before.is_some(){"before"}else{"through"},"messageID":boundary_id}});
-    st.app.store.v2_update(&fork.id, &state)?;
-    st.app.v2.emit(
-        &fork.id,
-        "session.forked",
-        json!({"sessionID":fork.id,"parentID":sid,"boundary":state["fork"]["boundary"]}),
-        true,
-    );
+    let state = st.app.store.v2_state(&fork.id)?;
+    // A fork of a session without settled history has no cut to record; its
+    // creation was already announced.
+    if state["fork"].is_object() {
+        st.app.v2.emit(
+            &fork.id,
+            "session.forked",
+            json!({"sessionID":fork.id,"parentID":sid,"boundary":state["fork"]["boundary"]}),
+            true,
+        );
+    }
     Ok(data(wire::session(&fork, &state)))
 }
 async fn revert_stage(
     State(st): State<AppState>,
     Path(sid): Path<String>,
-    Json(body): Json<Value>,
+    Body(body): Body,
 ) -> Result<Json<Value>> {
     required(&st, &sid)?;
     if st.app.store.is_busy(&sid)? {
@@ -1210,7 +1285,7 @@ async fn revert_stage(
         ));
     }
     let id = wire::string(&body, "messageID")?;
-    if st.app.store.message(&sid, id)?.is_none() {
+    if !public_message(&st, &sid, id)? {
         return Err(missing("MessageNotFoundError", &sid, "messageID", id));
     }
     let revert = json!({"messageID":id,"files":[]});
@@ -1295,7 +1370,7 @@ async fn permissions(State(st): State<AppState>, Path(sid): Path<String>) -> Res
 async fn permission_reply(
     State(st): State<AppState>,
     Path((sid, id)): Path<(String, String)>,
-    Json(body): Json<Value>,
+    Body(body): Body,
 ) -> Result<StatusCode> {
     required(&st, &sid)?;
     let decision = wire::string(&body, "decision")?;
@@ -1335,7 +1410,7 @@ fn question(st: &AppState, sid: &str, id: &str) -> Result<QuestionRequest> {
 async fn form_reply(
     State(st): State<AppState>,
     Path((sid, id)): Path<(String, String)>,
-    Json(body): Json<Value>,
+    Body(body): Body,
 ) -> Result<StatusCode> {
     let q = question(&st, &sid, &id)?;
     let answer = body["answer"]
@@ -1366,6 +1441,28 @@ async fn form_reply(
         .collect::<Result<Vec<Vec<String>>>>()?;
     q.validate_answers(&answers)
         .map_err(OperationError::invalid)?;
+    // Hold each answer to the field the form advertised: every field is
+    // required, and a field without custom input accepts only its options.
+    for (question, values) in q.questions.iter().zip(&answers) {
+        if values.iter().all(|value| value.trim().is_empty()) {
+            return Err(invalid("Every form field requires an answer"));
+        }
+        let options: Vec<&str> = question["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|option| option["label"].as_str())
+            .collect();
+        let custom = question["multiple"] != true && question["custom"].as_bool().unwrap_or(true);
+        if !custom
+            && !options.is_empty()
+            && values
+                .iter()
+                .any(|value| !options.contains(&value.as_str()))
+        {
+            return Err(invalid("Answer is not one of the field's options"));
+        }
+    }
     if !st.app.questions.reply(&q.id, answers) {
         return Err(Error {
             status: StatusCode::CONFLICT,
@@ -1401,7 +1498,7 @@ async fn instructions(State(st): State<AppState>, Path(sid): Path<String>) -> Re
 async fn instruction_put(
     State(st): State<AppState>,
     Path((sid, key)): Path<(String, String)>,
-    Json(body): Json<Value>,
+    Body(body): Body,
 ) -> Result<StatusCode> {
     required(&st, &sid)?;
     if key.is_empty()
@@ -1474,7 +1571,7 @@ async fn mcp_add(
     State(st): State<AppState>,
     Path(name): Path<String>,
     Query(query): Query<HashMap<String, String>>,
-    Json(body): Json<Value>,
+    Body(body): Body,
 ) -> Result<StatusCode> {
     let app = mcp(&st, &query).await?;
     let status = app

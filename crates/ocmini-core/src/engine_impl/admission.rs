@@ -14,7 +14,9 @@ impl EngineApi for Engine {
             let Some(state) = running.get_mut(sid).and_then(SessionSlot::active_mut) else {
                 return Ok(None);
             };
-            if state.cancel.is_cancelled() || app.store.has_waiting(sid)? {
+            // Queued input waits for the whole turn, end gate included; only
+            // a steer pre-empts the gate, as at every other step boundary.
+            if state.cancel.is_cancelled() || app.store.has_steering(sid)? {
                 return Ok(None);
             }
             let token = CancellationToken::new();
@@ -46,7 +48,7 @@ impl EngineApi for Engine {
                 .get(sid)
                 .and_then(SessionSlot::active)
                 .is_some_and(|s| !s.cancel.is_cancelled())
-                && !app.store.has_waiting(sid)?)
+                && !app.store.has_steering(sid)?)
         })
     }
     async fn admit(
@@ -62,10 +64,7 @@ impl EngineApi for Engine {
         let app = app.for_directory(&session.directory)?;
         crate::sessions::start_sandbox(&app, &session)?;
         #[cfg(feature = "sandbox")]
-        self.sandboxes
-            .lock()
-            .unwrap()
-            .insert(sid.clone(), Arc::downgrade(&app.sandbox));
+        self.remember_sandbox(&app.sandbox);
         let mid = request
             .message_id
             .get_or_insert_with(|| hex_id("msg_"))
@@ -225,9 +224,21 @@ impl EngineApi for Engine {
                 .store
                 .get_session(&sid)?
                 .ok_or_else(|| OperationError::not_found("Session not found"))?;
-            let mut guard = self.lock_settled(&sid);
             let mid = request.message_id.clone().unwrap_or_else(|| hex_id("msg_"));
             validate_message_id(&mid, request.v2.is_some() || app.v2.enabled(&sid))?;
+            // Reading and encoding attachments can take a while; do it before
+            // taking the engine-wide lock that admissions and interrupts for
+            // every session share. A retried ID keeps its stored snapshot.
+            let snapshotted = app.store.message_owner(&mid)?.is_none();
+            if snapshotted {
+                validate_parts(&request.parts, request.part_scope())?;
+                for part in &mut request.parts {
+                    if part["type"] == "file" {
+                        crate::attachments::snapshot(part).map_err(OperationError::invalid)?;
+                    }
+                }
+            }
+            let mut guard = self.lock_settled(&sid);
             let (tx, rx) = oneshot::channel();
             if let Some(owner) = app.store.message_owner(&mid)? {
                 if owner != sid {
@@ -243,6 +254,21 @@ impl EngineApi for Engine {
                     return Err(OperationError::invalid(
                         "messageID already belongs to an assistant message",
                     ));
+                }
+                // A retry is the same kind of input; a prompt and a control
+                // racing with one ID must not share a receipt.
+                let kind = |input: Option<&Value>| {
+                    input
+                        .and_then(|v| v["kind"].as_str())
+                        .unwrap_or("user")
+                        .to_owned()
+                };
+                if let Some(requested) = &request.v2 {
+                    if kind(existing.info.extra.get("ocminiV2Input")) != requested.kind {
+                        return Err(OperationError::conflict(
+                            "messageID already belongs to another input",
+                        ));
+                    }
                 }
                 if let Some((value, finalizing)) = app.store.turn_result(&mid)? {
                     if finalizing {
@@ -314,7 +340,7 @@ impl EngineApi for Engine {
             let agent = normalize_request(&cfg, &app, &sid, &mut request)?;
             let mut seen_parts = HashSet::new();
             for part in &mut request.parts {
-                if part["type"] == "file" {
+                if part["type"] == "file" && !snapshotted {
                     crate::attachments::snapshot(part)?;
                 }
                 let id = part["id"]
@@ -412,7 +438,8 @@ impl EngineApi for Engine {
                 state.waiters.entry(mid).or_default().push(tx);
                 return Ok(rx);
             }
-            let cancel = self.claim(&mut guard, &app, &sid, Some((mid, tx)))?;
+            // The lease was reserved before the prompt was stored.
+            let cancel = Self::install(&mut guard, &app, &sid, Some((mid, tx)));
             drop(guard);
             crate::sessions::set_status(&app, &sid, event::SessionStatus::Busy);
             let engine = self.clone();
@@ -451,14 +478,17 @@ impl EngineApi for Engine {
 
     fn abort(&self, sid: &str) {
         #[cfg(feature = "sandbox")]
-        if let Some(registry) = self
-            .sandboxes
-            .lock()
-            .unwrap()
-            .get(sid)
-            .and_then(std::sync::Weak::upgrade)
         {
-            registry.stop_jobs(sid);
+            let registries: Vec<_> = self
+                .sandboxes
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .collect();
+            for registry in registries {
+                registry.stop_jobs(sid);
+            }
         }
 
         crate::blocking::run(|| {
@@ -479,7 +509,6 @@ impl EngineApi for Engine {
                     admission.cancel.cancel();
                     let _ = admission.app.store.cancel_hook_admissions(&id);
                 }
-                crate::tools::cancel_background_jobs(&id);
                 if let Some(state) = running.get(&id).and_then(SessionSlot::active) {
                     state.cancel.cancel();
                     // This also rejects reservations held by sibling
@@ -500,6 +529,9 @@ impl EngineApi for Engine {
                             .map(|s| s.id),
                     );
                 }
+                // Sweep after cancelling: a job registered after the sweep
+                // then sees its call cancelled and stops itself.
+                crate::tools::cancel_background_jobs(&id);
             }
         })
     }
@@ -621,6 +653,15 @@ fn normalize_request(
         return Err(OperationError::invalid(format!(
             "Agent '{agent}' is disabled"
         )));
+    }
+    if request
+        .v2
+        .as_ref()
+        .is_some_and(|input| input.kind == "move")
+    {
+        // A move only relocates the session; it never reaches a model.
+        validate_parts(&request.parts, request.part_scope())?;
+        return Ok(agent);
     }
     if request.variant.is_none() && request.model.is_none() {
         request.variant = cfg

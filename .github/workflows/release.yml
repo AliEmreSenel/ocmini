@@ -63,7 +63,10 @@ jobs:
         shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/cross"
-          curl --fail --location --retry 3 https://github.com/cross-rs/cross/releases/download/v0.2.5/cross-x86_64-unknown-linux-gnu.tar.gz | tar -xz -C "$RUNNER_TEMP/cross"
+          curl --fail --location --retry 3 https://github.com/cross-rs/cross/releases/download/v0.2.5/cross-x86_64-unknown-linux-gnu.tar.gz -o "$RUNNER_TEMP/cross.tar.gz"
+          # Digest of the published v0.2.5 asset: this tool builds distributed binaries.
+          echo "642375d1bcf3bd88272c32ba90e999f3d983050adf45e66bd2d3887e8e838bad  $RUNNER_TEMP/cross.tar.gz" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/cross.tar.gz" -C "$RUNNER_TEMP/cross"
           echo "$RUNNER_TEMP/cross" >> "$GITHUB_PATH"
 
       # Builds both ocmini and the standalone ocmini-sandbox binary.

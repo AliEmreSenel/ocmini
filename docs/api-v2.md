@@ -53,7 +53,7 @@ POST /api/session/{sessionID}/prompt accepts:
 
 The response contains the admitted inbox item. Admission is durable before acknowledgment; pending input is excluded from public v2 history until execution takes it. Reusing the same user ID returns the original receipt without another provider call. Files retain the existing attachment snapshot behavior. Explicit skill mentions load discovered skill content into the admitted request.
 
-Delivery defaults to steer. Steers are considered at safe step boundaries; queue items wait for the current turn to finish. Compaction/move controls form ordering barriers. resume:false records input without starting execution, including after restart; it becomes eligible when another input resumes execution. GET /inbox inspects pending items and DELETE /inbox/{inboxID} retracts one.
+Delivery defaults to steer. Steers are considered at safe step boundaries; queue items wait for the current turn to finish. Compaction/move controls form ordering barriers: every input admitted before one is delivered first, whatever its delivery mode. History records each input at its delivery position, so the provider context, compaction, rewind and fork follow the order in which the model received inputs; pending input is not part of any of them. resume:false records input without starting execution, including after restart; it becomes eligible when another input resumes execution. GET /inbox inspects pending items and DELETE /inbox/{inboxID} retracts one. Prompt files accept file: and data: URIs; receipts carry them inline as base64.
 
 POST /synthetic admits synthetic text and metadata through the same inbox. Background subagent reports carry source:subagent and childID metadata so T3 can attribute autonomous follow-up work.
 

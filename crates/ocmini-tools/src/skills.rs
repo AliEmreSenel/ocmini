@@ -11,6 +11,22 @@ pub struct Input {
 }
 
 pub fn list(directory: Option<&str>, extra: &[String]) -> Vec<Value> {
+    collect(directory, extra, read_skill)
+}
+
+/// Each skill's name, description and location, read from its front matter
+/// only. Prompt assembly lists skills without loading their bodies; the
+/// skill tool loads the one it needs. Discovery order and shadowing are the
+/// same as [`list`].
+pub fn summaries(directory: Option<&str>, extra: &[String]) -> Vec<Value> {
+    collect(directory, extra, read_summary)
+}
+
+fn collect(
+    directory: Option<&str>,
+    extra: &[String],
+    read: fn(&Path) -> Option<Value>,
+) -> Vec<Value> {
     let home = std::env::var("HOME").ok().filter(|v| !v.is_empty());
     let config = std::env::var("XDG_CONFIG_HOME")
         .ok()
@@ -52,7 +68,7 @@ pub fn list(directory: Option<&str>, extra: &[String]) -> Vec<Value> {
     let mut skills = BTreeMap::new();
     for root in unique {
         for path in discover(&root) {
-            if let Some(skill) = read_skill(&path) {
+            if let Some(skill) = read(&path) {
                 skills.insert(skill["name"].as_str().unwrap().to_owned(), skill);
             }
         }
@@ -84,10 +100,7 @@ fn discover(root: &Path) -> Vec<PathBuf> {
     files
 }
 
-fn read_skill(path: &Path) -> Option<Value> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    let (fields, content) = crate::config::markdown_frontmatter(&raw)
-        .unwrap_or_else(|_| (Default::default(), raw.as_str()));
+fn skill_name<'a>(fields: &'a serde_json::Map<String, Value>, path: &'a Path) -> Option<&'a str> {
     let fallback = path.parent()?.file_name()?.to_str()?;
     let name = fields
         .get("name")
@@ -95,9 +108,42 @@ fn read_skill(path: &Path) -> Option<Value> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(fallback);
-    if name.trim().is_empty() {
-        return None;
+    (!name.trim().is_empty()).then_some(name)
+}
+
+fn read_summary(path: &Path) -> Option<Value> {
+    use std::io::BufRead;
+    let mut reader = std::io::BufReader::new(crate::files::open_regular(path).ok()?);
+    let mut head = String::new();
+    reader.read_line(&mut head).ok()?;
+    if matches!(head.trim_start_matches('\u{feff}'), "---\n" | "---\r\n") {
+        loop {
+            let start = head.len();
+            if reader.read_line(&mut head).ok()? == 0 {
+                break;
+            }
+            if head[start..].trim_end_matches(['\r', '\n']) == "---" {
+                break;
+            }
+        }
+    } else {
+        head.clear();
     }
+    let fields = crate::config::markdown_frontmatter(&head)
+        .map(|(fields, _)| fields)
+        .unwrap_or_default();
+    let name = skill_name(&fields, path)?;
+    let location = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    Some(
+        json!({"name":name,"id":name,"description":fields.get("description").and_then(Value::as_str).unwrap_or_default().trim(),"location":location}),
+    )
+}
+
+fn read_skill(path: &Path) -> Option<Value> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let (fields, content) = crate::config::markdown_frontmatter(&raw)
+        .unwrap_or_else(|_| (Default::default(), raw.as_str()));
+    let name = skill_name(&fields, path)?;
     let path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     raw.hash(&mut hash);
@@ -187,6 +233,41 @@ pub fn render_content(out: &mut ToolOutput) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summaries_match_the_full_listing_without_bodies() {
+        let root = tempfile::tempdir().unwrap();
+        for (dir, text) in [
+            (
+                "one",
+                "---\nname: first\ndescription: >-\n  Folded\n  text.\n---\nBody one\n",
+            ),
+            ("two", "No front matter at all\n"),
+            ("three", "\u{feff}---\r\nname: third\r\n---\r\nBody\r\n"),
+            ("four", "---\n--- \nname: fourth\n---\nBody four\n"),
+        ] {
+            std::fs::create_dir_all(root.path().join(dir)).unwrap();
+            std::fs::write(root.path().join(dir).join("SKILL.md"), text).unwrap();
+        }
+        let extra = [root.path().display().to_string()];
+        let base = root.path().canonicalize().unwrap();
+        let ours = |skills: Vec<Value>| -> Vec<Value> {
+            skills
+                .into_iter()
+                .filter(|s| Path::new(s["location"].as_str().unwrap()).starts_with(&base))
+                .collect()
+        };
+        let full = ours(list(None, &extra));
+        let short = ours(summaries(None, &extra));
+        assert_eq!(full.len(), 4);
+        assert_eq!(short.len(), 4);
+        for (full, short) in full.iter().zip(&short) {
+            for key in ["name", "description", "location"] {
+                assert_eq!(full[key], short[key], "{key}");
+            }
+            assert!(short.get("content").is_none());
+        }
+    }
 
     #[test]
     fn parses_yaml_quotes_folded_descriptions_and_body() {

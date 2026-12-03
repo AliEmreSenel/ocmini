@@ -227,10 +227,10 @@ impl AuthStore {
             return Ok(entry);
         }
         let Some(AuthEntry::Oauth {
-            refresh,
-            enterprise_url,
-            account_id,
-            metadata,
+            mut refresh,
+            mut enterprise_url,
+            mut account_id,
+            mut metadata,
             ..
         }) = entry.clone()
         else {
@@ -256,11 +256,30 @@ impl AuthStore {
             ));
             let claim = cache_lock(&lock).await?;
             if let Some(cached) = crate::blocking::run(|| read_cache(path).remove(provider))
-                .filter(|cached| cached.source == source && cached.credential.fresh())
+                .filter(|cached| cached.source == source)
             {
-                let credential = cached.credential.clone();
-                self.refreshed.lock().await.insert(provider.into(), cached);
-                return Ok(Some(credential));
+                if cached.credential.fresh() {
+                    let credential = cached.credential.clone();
+                    self.refreshed.lock().await.insert(provider.into(), cached);
+                    return Ok(Some(credential));
+                }
+                // A sibling process rotated this credential. Its refresh token
+                // is the only valid one now, even after the access expired.
+                if let AuthEntry::Oauth {
+                    refresh: rotated,
+                    enterprise_url: url,
+                    account_id: account,
+                    metadata: meta,
+                    ..
+                } = cached.credential
+                {
+                    if !rotated.is_empty() {
+                        refresh = rotated;
+                        enterprise_url = url;
+                        account_id = account;
+                        metadata = meta;
+                    }
+                }
             }
             Some(claim)
         } else {

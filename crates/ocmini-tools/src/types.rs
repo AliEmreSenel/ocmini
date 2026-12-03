@@ -7,6 +7,8 @@ pub enum FailureKind {
     SandboxRefused,
     NotFound,
     Busy,
+    /// The request names something that already exists as something else.
+    Conflict,
     Cancelled,
     HookRejected,
     HookReentry,
@@ -21,6 +23,7 @@ impl FailureKind {
             | Self::SandboxRefused
             | Self::NotFound
             | Self::Busy
+            | Self::Conflict
             | Self::HookReentry => "error",
             Self::Cancelled => "cancelled",
             Self::HookRejected => "hook_rejected",
@@ -48,6 +51,9 @@ impl OperationError {
     }
     pub fn busy(message: impl Into<String>) -> Self {
         Self::new(FailureKind::Busy, message)
+    }
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::new(FailureKind::Conflict, message)
     }
     pub fn new(kind: FailureKind, message: impl Into<String>) -> Self {
         Self {

@@ -19,9 +19,99 @@ struct Entry {
     settings: Arc<Value>,
     policy: Option<Policy>,
     runner: Option<Arc<Runner>>,
+    /// Identifies `runner`, so a file handle can tell whether the runner that
+    /// created it is still the one serving the session.
+    generation: u64,
+    /// Which registration owns cleanup until a fork commits.
+    pending_fork: Option<u64>,
+    /// Cancelled when the session's execution environment changes. A
+    /// snapshot holding it uncancelled still describes the current entry.
+    host: CancellationToken,
+    /// Tokens of the calls the host is running for the session outside any
+    /// runner, by key; see [`Registry::bind_host`].
+    calls: HashMap<u64, CancellationToken>,
+}
+impl Entry {
+    fn require_created(&self) -> Result<(), OperationError> {
+        if self.pending_fork.is_some() {
+            return Err(OperationError::busy("Session is being created"));
+        }
+        Ok(())
+    }
+    /// Cancels the host work of the environment being replaced, and every
+    /// snapshot of it, so work started from a stale snapshot stops too.
+    fn end_host_work(&mut self) {
+        self.host.cancel();
+        for (_, call) in self.calls.drain() {
+            call.cancel();
+        }
+    }
+}
+/// Each started runner gets a new generation.
+fn next_generation() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+/// A host call bound by [`Registry::bind_host`]; dropping it unbinds the call.
+pub struct HostCall {
+    registry: std::sync::Weak<Registry>,
+    id: String,
+    key: u64,
+}
+impl Drop for HostCall {
+    fn drop(&mut self) {
+        if let Some(registry) = self.registry.upgrade() {
+            if let Some(entry) = registry.entries.lock().unwrap().get_mut(&self.id) {
+                entry.calls.remove(&self.key);
+            }
+        }
+    }
+}
+/// A session's execution environment at one moment; see [`Registry::environment`].
+pub struct Environment {
+    sandboxed: bool,
+    runner: Option<(Arc<Runner>, u64)>,
+    /// Cancelled when the environment changes, ending host work started in it.
+    pub host: Option<CancellationToken>,
+}
+impl Environment {
+    /// The generation of this snapshot's runner, if it has one.
+    pub fn runner_generation(&self) -> Option<u64> {
+        self.runner.as_ref().map(|(_, generation)| *generation)
+    }
+    /// The runner generation when the session is sandboxed: 0 if its runner
+    /// has not started. `None` when tools run on the host.
+    pub fn generation(&self) -> Option<u64> {
+        self.sandboxed.then(|| {
+            self.runner
+                .as_ref()
+                .map_or(0, |(_, generation)| *generation)
+        })
+    }
+    /// Sends a request to this snapshot's runner. A runner replaced since the
+    /// snapshot was taken fails the request instead of a newer one serving it.
+    pub async fn request(
+        &self,
+        id: &str,
+        method: &str,
+        mut args: Value,
+        cancel: CancellationToken,
+        lease: Option<Box<dyn Send>>,
+        directory: Option<&str>,
+    ) -> Result<Value, OperationError> {
+        let (runner, _) = self.runner.as_ref().ok_or("Runner is unavailable")?;
+        if let Some(object) = args.as_object_mut() {
+            object.insert("_ocmini_session".into(), id.into());
+        }
+        runner
+            .request(method, args, cancel, lease, directory.map(str::to_owned))
+            .await
+    }
 }
 pub struct Registry {
     entries: Mutex<HashMap<String, Entry>>,
+    /// Serializes settings changes so each merges against the saved row.
+    updates: Mutex<()>,
     folder: PathBuf,
     overrides: Overrides,
     preset: Option<String>,
@@ -41,6 +131,7 @@ impl Registry {
             .map_err(|e| OperationError::sandbox_refused(ocmini_sandbox::refusal(e)))?;
         let registry = Self {
             entries: Default::default(),
+            updates: Default::default(),
             folder,
             overrides,
             preset: std::env::var("OCMINI_SANDBOX_PRESET")
@@ -219,31 +310,48 @@ impl Registry {
                     .map_err(|e| OperationError::invalid(format!("Invalid sandbox rules: {e}")))
             })
             .transpose()?;
-        let mut settings = match preset {
-            Some(preset) => {
-                let mut settings = self.preset_settings(&session.directory, preset)?;
-                // Selecting a preset also recovers from unreadable saved settings.
-                settings.rules = self.current(session).map(|s| s.rules).unwrap_or_default();
-                settings
+        // A preset-only and a rules-only change must not each replace the
+        // other's field from an older snapshot. Each change merges against
+        // the saved row and saves only if that row is still current; another
+        // process's change in between means merging again.
+        let _update = self.updates.lock().unwrap();
+        for _ in 0..8 {
+            let session = &app
+                .store
+                .get_session(&session.id)?
+                .ok_or_else(|| OperationError::not_found("Session not found"))?;
+            let mut settings = match preset {
+                Some(preset) => {
+                    let mut settings = self.preset_settings(&session.directory, preset)?;
+                    // Selecting a preset also recovers from unreadable saved settings.
+                    settings.rules = self.current(session).map(|s| s.rules).unwrap_or_default();
+                    settings
+                }
+                None => self.current(session)?,
+            };
+            if let Some(rules) = &rules {
+                settings.rules = rules.clone();
             }
-            None => self.current(session)?,
-        };
-        if let Some(rules) = rules {
-            settings.rules = rules;
+            if let Some(saved) = self.replace(session, settings, app)? {
+                return Ok(saved);
+            }
         }
-        self.replace(session, settings, app)
+        Err(OperationError::busy(
+            "The sandbox settings kept changing; try again",
+        ))
     }
     /// Saves a root session's new settings after checking them as a launch
     /// would, and moves its tree onto them at once. Runners under the old
     /// policy stop with their background jobs; a busy session gets a new
     /// runner immediately, an idle one when its next turn starts. A command
     /// running at that moment fails rather than finishing under old grants.
+    /// `None` means the saved settings no longer match `session`.
     fn replace(
         &self,
         session: &Session,
         mut settings: Settings,
         app: &crate::engine::App,
-    ) -> Result<Value, OperationError> {
+    ) -> Result<Option<Value>, OperationError> {
         if session.parent_id.is_some() {
             return Err(OperationError::invalid(
                 "A subagent session uses its parent's sandbox",
@@ -263,9 +371,17 @@ impl Registry {
         }
         let saved = Arc::new(serde_json::to_value(&settings).map_err(|e| refused(e.to_string()))?);
         let mut entries = self.entries.lock().unwrap();
-        let mut found = false;
+        if let Some(entry) = entries.get(&session.id) {
+            entry.require_created()?;
+        }
+        // Compare and set within the write transaction.
+        let (mut found, mut current_row) = (false, true);
         app.store.mutate_session(&session.id, |current| {
             found = true;
+            if current.sandbox != session.sandbox || current.directory != session.directory {
+                current_row = false;
+                return Ok(false);
+            }
             if current.sandbox.as_ref() == Some(saved.as_ref()) {
                 return Ok(false);
             }
@@ -275,8 +391,12 @@ impl Registry {
         if !found {
             return Err(OperationError::not_found("Session not found"));
         }
+        if !current_row {
+            return Ok(None);
+        }
         let tree = tree(&entries, &session.id);
         let mut moved = Vec::new();
+        let mut stopped = Vec::new();
         for id in &tree {
             let entry = entries.get_mut(id).expect("tree entry");
             if entry.settings == saved {
@@ -284,19 +404,29 @@ impl Registry {
             }
             entry.settings = saved.clone();
             entry.policy = policy.clone();
-            if let Some(runner) = entry.runner.take() {
-                runner.stop("Sandbox settings changed");
-            }
-            // Jobs started without a sandbox must not outlive a new one.
+            stopped.extend(entry.runner.take());
+            // A command the host is running for the session, outside any
+            // runner, must not keep its old grants either. Its call is
+            // cancelled here, before the sweep below, so a job it registers
+            // after the sweep sees the cancellation and stops itself.
+            entry.end_host_work();
+            entry.host = CancellationToken::new();
+            // Jobs started without a sandbox must not outlive a new one, and
+            // file changes prepared for the old environment cannot commit in
+            // the new one; their path reservations end here.
             crate::tools::cancel_background_jobs(id);
+            app.effects.end(id);
             moved.push(id.clone());
         }
-        if let Some(policy) = &policy {
-            for id in moved {
-                if !app.store.is_busy(&id)? {
+        let mut restart = || -> Result<(), OperationError> {
+            let Some(policy) = &policy else {
+                return Ok(());
+            };
+            for id in &moved {
+                if !app.store.is_busy(id)? {
                     continue;
                 }
-                let Some(current) = app.store.get_session(&id)? else {
+                let Some(current) = app.store.get_session(id)? else {
                     continue;
                 };
                 let runner = Runner::start(&current, policy.clone()).map_err(|e| {
@@ -305,10 +435,22 @@ impl Registry {
                         e.message
                     ))
                 })?;
-                entries.get_mut(&id).expect("tree entry").runner = Some(runner);
+                let entry = entries.get_mut(id).expect("tree entry");
+                entry.runner = Some(runner);
+                entry.generation = next_generation();
             }
+            Ok(())
+        };
+        let restarted = restart();
+        drop(entries);
+        // New runners serve the tree from here on. Stopping an old one waits
+        // for it to end its jobs; tool dispatch in other sessions must not
+        // wait behind it.
+        for runner in stopped {
+            runner.stop("Sandbox settings changed");
         }
-        Ok((*saved).clone())
+        restarted?;
+        Ok(Some((*saved).clone()))
     }
     /// Background jobs still running in a root session tree's runners. A
     /// sandbox change stops them.
@@ -337,15 +479,109 @@ impl Registry {
         count
     }
     pub fn start(&self, session: &Session, app: &crate::engine::App) -> Result<(), OperationError> {
-        self.start_inner(session, app, true).map(|_| ())
+        let mut entries = self.entries.lock().unwrap();
+        // A caller can have loaded the session before a delete removed its
+        // runner. Check that snapshot before creating a new registry entry.
+        let current;
+        let session = if entries.contains_key(&session.id) {
+            session
+        } else {
+            current = app
+                .store
+                .get_session(&session.id)?
+                .filter(|s| s.slug == session.slug && s.time.created == session.time.created)
+                .ok_or_else(|| OperationError::not_found("Session not found"))?;
+            if current.directory != session.directory {
+                return Err(OperationError::busy("Session directory changed; retry"));
+            }
+            &current
+        };
+        self.start_inner(&mut entries, session, app, true)
+            .map(|_| ())
     }
-    pub fn prepare(
+    pub fn create_session(
         &self,
         session: &mut Session,
         app: &crate::engine::App,
     ) -> Result<(), OperationError> {
-        session.sandbox = Some((*self.start_inner(session, app, false)?).clone());
-        Ok(())
+        let mut entries = self.entries.lock().unwrap();
+        if let Some(entry) = entries.get(&session.id) {
+            entry.require_created()?;
+        }
+        let existing = entries.contains_key(&session.id);
+        session.sandbox = Some((*self.start_inner(&mut entries, session, app, false)?).clone());
+        let result = app.store.create_session(session);
+        // Keep preparation and insertion together in this registry. If the
+        // insert is refused, another attempt for the same ID must be able to
+        // prepare its own runner. An existing session still owns its entry.
+        let discarded = if result.is_err() && !existing {
+            entries.remove(&session.id)
+        } else {
+            None
+        };
+        drop(entries);
+        if let Some(runner) = discarded.and_then(|entry| entry.runner) {
+            runner.stop("Session creation failed");
+        }
+        result
+    }
+    /// Start a fork's fresh root runner before publishing the session. The
+    /// registry entry is ready when the database commits, with the registry
+    /// unlocked while the transcript is copied.
+    pub(crate) fn save_fork(
+        &self,
+        mut session: Session,
+        app: &crate::engine::App,
+        save: impl FnOnce(Session) -> Result<Session, OperationError>,
+    ) -> Result<Session, OperationError> {
+        struct Registration<'a> {
+            registry: &'a Registry,
+            id: String,
+            generation: u64,
+            committed: bool,
+        }
+        impl Drop for Registration<'_> {
+            fn drop(&mut self) {
+                let mut entries = self.registry.entries.lock().unwrap();
+                let Some(entry) = entries
+                    .get_mut(&self.id)
+                    .filter(|entry| entry.pending_fork == Some(self.generation))
+                else {
+                    return;
+                };
+                if self.committed {
+                    entry.pending_fork = None;
+                    return;
+                }
+                let discarded = entries.remove(&self.id);
+                drop(entries);
+                if let Some(mut entry) = discarded {
+                    entry.end_host_work();
+                    if let Some(runner) = entry.runner {
+                        runner.stop("Fork creation failed");
+                    }
+                }
+            }
+        }
+        let mut registration = {
+            let mut entries = self.entries.lock().unwrap();
+            if entries.contains_key(&session.id) || app.store.get_session(&session.id)?.is_some() {
+                return Err(OperationError::busy("Session ID is already in use"));
+            }
+            session.sandbox =
+                Some((*self.start_inner(&mut entries, &session, app, false)?).clone());
+            let entry = entries.get_mut(&session.id).expect("new fork entry");
+            entry.pending_fork = Some(entry.generation);
+            Registration {
+                registry: self,
+                id: session.id.clone(),
+                generation: entry.generation,
+                committed: false,
+            }
+        };
+        let result = save(session);
+        registration.committed = result.is_ok();
+        result
     }
     fn verify_saved(
         entries: &HashMap<String, Entry>,
@@ -355,7 +591,11 @@ impl Registry {
     ) -> Result<(), OperationError> {
         let mut root_id = id;
         let mut root = entries.get(root_id).ok_or("Sandbox entry is unavailable")?;
-        while let Some(parent) = &root.parent {
+        loop {
+            root.require_created()?;
+            let Some(parent) = &root.parent else {
+                break;
+            };
             root_id = parent;
             root = entries
                 .get(root_id)
@@ -378,19 +618,20 @@ impl Registry {
     }
     fn start_inner(
         &self,
+        entries: &mut HashMap<String, Entry>,
         session: &Session,
         app: &crate::engine::App,
         persist: bool,
     ) -> Result<Arc<Value>, OperationError> {
-        let mut entries = self.entries.lock().unwrap();
         if entries.contains_key(&session.id) {
-            Self::verify_saved(&entries, &session.id, Some(session), app)?;
+            Self::verify_saved(entries, &session.id, Some(session), app)?;
             let entry = entries.get_mut(&session.id).unwrap();
             // An ancestor can have a frozen policy without having run yet.
             // Failed runners remain present and are never respawned.
             if entry.runner.is_none() {
                 if let Some(policy) = &entry.policy {
                     entry.runner = Some(Runner::start(session, policy.clone())?);
+                    entry.generation = next_generation();
                 }
             }
             return Ok(entry.settings.clone());
@@ -403,7 +644,7 @@ impl Registry {
                 break None;
             };
             if let Some(entry) = entries.get(&parent) {
-                Self::verify_saved(&entries, &parent, None, app)?;
+                Self::verify_saved(entries, &parent, None, app)?;
                 break Some((entry.settings.clone(), entry.policy.clone()));
             }
             if parent == session.id || !seen.insert(parent.clone()) {
@@ -472,6 +713,10 @@ impl Registry {
                     settings: settings.clone(),
                     policy: policy.clone(),
                     runner: None,
+                    generation: 0,
+                    pending_fork: None,
+                    host: CancellationToken::new(),
+                    calls: HashMap::new(),
                 },
             );
         }
@@ -482,9 +727,67 @@ impl Registry {
                 settings: settings.clone(),
                 policy,
                 runner,
+                generation: next_generation(),
+                pending_fork: None,
+                host: CancellationToken::new(),
+                calls: HashMap::new(),
             },
         );
         Ok(settings)
+    }
+    /// How the session's tools run right now, read in one step: work bound to
+    /// this snapshot goes to its runner, or stops with its host token, even
+    /// if the sandbox changes while the work waits.
+    pub fn environment(&self, id: &str) -> Environment {
+        match self.entries.lock().unwrap().get(id) {
+            // Until the fork commits, dispatch finds no runner and cannot
+            // fall back to running work on the host.
+            Some(entry) if entry.pending_fork.is_some() => Environment {
+                sandboxed: true,
+                runner: None,
+                host: None,
+            },
+            Some(entry) => Environment {
+                sandboxed: entry.policy.is_some(),
+                runner: entry
+                    .runner
+                    .clone()
+                    .map(|runner| (runner, entry.generation)),
+                host: Some(entry.host.clone()),
+            },
+            None => Environment {
+                sandboxed: false,
+                runner: None,
+                host: None,
+            },
+        }
+    }
+    /// Ties a host call's `cancel` to the environment `host` was read from:
+    /// it is cancelled now if that environment has already changed, otherwise
+    /// in the same step as the change, before the session's background jobs
+    /// are swept. The tie ends when the returned guard drops.
+    pub fn bind_host(
+        self: &Arc<Self>,
+        id: &str,
+        host: &CancellationToken,
+        cancel: &CancellationToken,
+    ) -> HostCall {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let key = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut entries = self.entries.lock().unwrap();
+        // A change replaces and cancels the entry's token under this lock,
+        // so an uncancelled `host` is still the entry's own.
+        match entries.get_mut(id) {
+            Some(entry) if entry.pending_fork.is_none() && !host.is_cancelled() => {
+                entry.calls.insert(key, cancel.clone());
+            }
+            _ => cancel.cancel(),
+        }
+        HostCall {
+            registry: Arc::downgrade(self),
+            id: id.to_owned(),
+            key,
+        }
     }
     pub fn enabled(&self, id: &str) -> bool {
         self.entries
@@ -512,43 +815,39 @@ impl Registry {
         lease: Option<Box<dyn Send>>,
         directory: Option<&str>,
     ) -> Result<Value, OperationError> {
-        let runner = self
-            .entries
-            .lock()
-            .unwrap()
-            .get(id)
-            .and_then(|e| e.runner.clone())
-            .ok_or("Runner is unavailable")?;
-        let mut args = args;
-        if let Some(object) = args.as_object_mut() {
-            object.insert("_ocmini_session".into(), id.into());
-        }
-        runner
-            .request(method, args, cancel, lease, directory.map(str::to_owned))
+        self.environment(id)
+            .request(id, method, args, cancel, lease, directory)
             .await
     }
-    pub fn stop_jobs(self: &Arc<Self>, id: &str) {
-        let ids = descendants(&self.entries.lock().unwrap(), id);
-        for id in ids {
-            if self.enabled(&id) {
-                let registry = self.clone();
-                tokio::spawn(async move {
-                    let _ = registry
-                        .request(
-                            &id,
-                            "stop_jobs",
-                            serde_json::json!({}),
-                            CancellationToken::new(),
-                        )
-                        .await;
-                });
-            }
+    pub fn stop_jobs(&self, id: &str) {
+        let entries = self.entries.lock().unwrap();
+        for id in descendants(&entries, id) {
+            let Some(runner) = entries
+                .get(&id)
+                .filter(|entry| entry.pending_fork.is_none())
+                .and_then(|entry| entry.runner.clone())
+            else {
+                continue;
+            };
+            // A sandbox update may replace this runner before the stop runs.
+            tokio::spawn(async move {
+                let _ = runner
+                    .request(
+                        "stop_jobs",
+                        serde_json::json!({"_ocmini_session":id}),
+                        CancellationToken::new(),
+                        None,
+                        None,
+                    )
+                    .await;
+            });
         }
     }
     pub fn end(&self, id: &str) {
         let mut entries = self.entries.lock().unwrap();
         for id in descendants(&entries, id) {
-            if let Some(entry) = entries.remove(&id) {
+            if let Some(mut entry) = entries.remove(&id) {
+                entry.end_host_work();
                 if let Some(runner) = entry.runner {
                     runner.stop("Session ended");
                 }
@@ -944,5 +1243,54 @@ impl Runner {
         Err(OperationError::sandbox_refused(ocmini_sandbox::refusal(
             "sandbox requires Linux",
         )))
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_host_call_is_cancelled_in_the_step_that_changes_its_environment() {
+        let registry = Arc::new(Registry {
+            entries: Mutex::new(HashMap::new()),
+            updates: Mutex::new(()),
+            folder: PathBuf::new(),
+            overrides: Overrides::default(),
+            preset: None,
+        });
+        registry.entries.lock().unwrap().insert(
+            "ses".into(),
+            Entry {
+                parent: None,
+                settings: Arc::new(Value::Null),
+                policy: None,
+                runner: None,
+                generation: 0,
+                pending_fork: None,
+                host: CancellationToken::new(),
+                calls: HashMap::new(),
+            },
+        );
+        let host = registry.environment("ses").host.unwrap();
+        let call = CancellationToken::new();
+        let bound = registry.bind_host("ses", &host, &call);
+        assert!(!call.is_cancelled());
+        {
+            let mut entries = registry.entries.lock().unwrap();
+            let entry = entries.get_mut("ses").unwrap();
+            entry.end_host_work();
+            entry.host = CancellationToken::new();
+        }
+        // No task has to run first: the call already reads as cancelled.
+        assert!(call.is_cancelled());
+        drop(bound);
+        // A call bound from the stale snapshot is cancelled at once.
+        let late = CancellationToken::new();
+        let _late = registry.bind_host("ses", &host, &late);
+        assert!(late.is_cancelled());
+        // A finished call leaves nothing bound.
+        let current = registry.environment("ses").host.unwrap();
+        drop(registry.bind_host("ses", &current, &CancellationToken::new()));
+        assert!(registry.entries.lock().unwrap()["ses"].calls.is_empty());
     }
 }

@@ -419,6 +419,65 @@ async fn v2_deferred_inputs_are_hidden_cancelled_and_delivered_without_duplicate
 }
 
 #[tokio::test]
+async fn v2_a_sandbox_refusal_leaves_no_fork() {
+    let provider = Provider::start(vec![]).await;
+    let server = TestServer::start(&provider, json!({})).await;
+    let sid = session(&server).await;
+    let store = ocmini_core::store::Store::open(
+        &server.root.path().join(".local/share/ocmini/ocmini.db"),
+        "fork-sandbox-test",
+    )
+    .unwrap();
+    store
+        .mutate_session(&sid, |session| {
+            session.sandbox = Some(json!({"preset":"off","config":{"off":"invalid"}}));
+            Ok(true)
+        })
+        .unwrap();
+
+    let response = server
+        .post(&format!("/api/session/{sid}/fork"), &json!({}))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.text().await.unwrap();
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("Sandbox"), "{body}");
+    let sessions = store.list_sessions(None).unwrap();
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+    assert_eq!(sessions[0].id, sid);
+}
+
+#[tokio::test]
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
+async fn v2_a_runner_start_failure_leaves_no_fork() {
+    let provider = Provider::start(vec![]).await;
+    let server = TestServer::start(&provider, json!({"sandbox":"read-only"})).await;
+    let sid = session(&server).await;
+    let scratch = server.root.path().join(".local/share/ocmini/sandbox");
+    let saved_scratch = scratch.with_file_name("saved-sandbox");
+    std::fs::rename(&scratch, &saved_scratch).unwrap();
+    std::fs::write(&scratch, "obstruct new runner scratch directories").unwrap();
+
+    let path = format!("/api/session/{sid}/fork");
+    let response = server.post(&path, &json!({})).send().await.unwrap();
+    let status = response.status();
+    let body = response.text().await.unwrap();
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("Sandbox"), "{body}");
+    let listing = get(&server, "/api/session").await;
+    let sessions = listing["data"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1, "{listing}");
+    assert_eq!(sessions[0]["id"], sid);
+
+    std::fs::remove_file(&scratch).unwrap();
+    std::fs::rename(&saved_scratch, &scratch).unwrap();
+    let fork = post(&server, &path, json!({})).await;
+    assert_ne!(fork["data"]["id"], sid);
+}
+
+#[tokio::test]
 async fn v2_history_revert_fork_move_and_pagination_preserve_files_and_instructions() {
     let provider = Provider::start(vec![text_script("A", ""), text_script("B", "")]).await;
     let server = TestServer::start(&provider, json!({})).await;
@@ -505,6 +564,18 @@ async fn v2_subagent_tools_publish_child_linkage_and_native_question_forms() {
             .is_some_and(|id| id != sid)));
     let form = &observed.last().unwrap()["data"]["form"];
     assert!(form["id"].as_str().unwrap().starts_with("frm_"));
+    let empty = server
+        .post(
+            &format!(
+                "/api/session/{sid}/form/{}/reply",
+                form["id"].as_str().unwrap()
+            ),
+            &json!({"answer":{"0":[]}}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty.status(), 400, "a required field needs an answer");
     post(
         &server,
         &format!(
@@ -1590,4 +1661,499 @@ async fn v2_message_pagination_get_context_inbox_skills_command_and_form_events(
             .unwrap()
             .is_empty()
     );
+}
+
+/// Each provider message rendered as text, in request order.
+fn request_texts(request: &Value) -> Vec<String> {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(Value::to_string)
+        .collect()
+}
+fn position(texts: &[String], needle: &str) -> Option<usize> {
+    texts.iter().position(|text| text.contains(needle))
+}
+
+#[tokio::test]
+async fn v2_steers_overtake_queued_input_without_exposing_or_losing_context() {
+    let (release, gate) = oneshot::channel();
+    let mut stalled = text_script("First answer", "");
+    stalled.gate = Some(gate);
+    let mut provider = Provider::start(vec![
+        stalled,
+        text_script("Steer answer", ""),
+        text_script("Queued answer", ""),
+    ])
+    .await;
+    let server = TestServer::start(&provider, json!({})).await;
+    let sid = session(&server).await;
+    let mut events = server.events_at("/api/event").await;
+    post(
+        &server,
+        &format!("/api/session/{sid}/prompt"),
+        json!({"text":"Start"}),
+    )
+    .await;
+    events.through("session.text.delta").await;
+    post(
+        &server,
+        &format!("/api/session/{sid}/prompt"),
+        json!({"id":"msg_queued","text":"Queued input","delivery":"queue"}),
+    )
+    .await;
+    post(
+        &server,
+        &format!("/api/session/{sid}/prompt"),
+        json!({"id":"msg_steer","text":"Steering input"}),
+    )
+    .await;
+    release.send(()).unwrap();
+    provider.request().await;
+    let steer = request_texts(&provider.request().await);
+    assert!(position(&steer, "Steering input").is_some());
+    assert!(
+        position(&steer, "Queued input").is_none(),
+        "undelivered input must not reach the model early: {steer:?}"
+    );
+    let queued = request_texts(&provider.request().await);
+    let answer = position(&queued, "Steer answer").expect("the steer's exchange stays in context");
+    let input = position(&queued, "Queued input").unwrap();
+    assert!(
+        answer < input,
+        "queued input follows the work it waited for: {queued:?}"
+    );
+    assert_eq!(input, queued.len() - 1);
+    events.through("session.execution.succeeded").await;
+    let history = get(&server, &format!("/api/session/{sid}/message")).await;
+    let ids: Vec<_> = history["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    let steer_at = ids.iter().position(|id| *id == "msg_steer").unwrap();
+    let queued_at = ids.iter().position(|id| *id == "msg_queued").unwrap();
+    assert!(
+        steer_at < queued_at,
+        "history follows delivery order: {ids:?}"
+    );
+}
+
+#[tokio::test]
+async fn v2_compaction_during_a_turn_keeps_the_queued_prompt() {
+    let (release, gate) = oneshot::channel();
+    let mut near_limit = Script::ok(vec![
+        json!({"choices": [{"index": 0, "delta": {"content": "working"}, "finish_reason": null}]}),
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 31000, "completion_tokens": 100}}),
+    ]);
+    near_limit.gate = Some(gate);
+    let mut provider = Provider::start(vec![
+        near_limit,
+        text_script("Summary ", "text"),
+        text_script("Queued ", "answer"),
+    ])
+    .await;
+    let server = TestServer::start(&provider, json!({})).await;
+    let sid = session(&server).await;
+    let mut events = server.events_at("/api/event").await;
+    post(
+        &server,
+        &format!("/api/session/{sid}/prompt"),
+        json!({"text":"Start"}),
+    )
+    .await;
+    events.through("session.text.delta").await;
+    post(
+        &server,
+        &format!("/api/session/{sid}/prompt"),
+        json!({"id":"msg_after","text":"Prompt admitted mid-turn","delivery":"queue"}),
+    )
+    .await;
+    release.send(()).unwrap();
+    provider.request().await;
+    let summary = provider.request().await;
+    assert!(summary["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Summarize the conversation"));
+    let next = request_texts(&provider.request().await);
+    assert!(position(&next, "Continuation summary").is_some());
+    assert_eq!(
+        position(&next, "Prompt admitted mid-turn"),
+        Some(next.len() - 1),
+        "the prompt being executed must reach the model: {next:?}"
+    );
+}
+
+#[tokio::test]
+async fn v2_a_move_waits_for_input_queued_before_it() {
+    let (release, gate) = oneshot::channel();
+    let mut stalled = text_script("First", "");
+    stalled.gate = Some(gate);
+    let mut provider = Provider::start(vec![stalled, text_script("Queued answer", "")]).await;
+    let server = TestServer::start(&provider, json!({})).await;
+    let sid = session(&server).await;
+    let destination = server.root.path().join("destination-dir");
+    std::fs::create_dir(&destination).unwrap();
+    let mut events = server.events_at("/api/event").await;
+    post(
+        &server,
+        &format!("/api/session/{sid}/prompt"),
+        json!({"text":"Start"}),
+    )
+    .await;
+    events.through("session.text.delta").await;
+    post(
+        &server,
+        &format!("/api/session/{sid}/prompt"),
+        json!({"text":"Queued before the move","delivery":"queue"}),
+    )
+    .await;
+    post(
+        &server,
+        &format!("/api/session/{sid}/move"),
+        json!({"directory":destination}),
+    )
+    .await;
+    release.send(()).unwrap();
+    provider.request().await;
+    let queued = provider.request().await;
+    let system = queued["messages"][0].to_string();
+    assert!(
+        !system.contains("destination-dir"),
+        "earlier input runs in the original directory: {system}"
+    );
+    events.through("session.moved").await;
+    let moves = get(
+        &server,
+        &format!("/api/session/{sid}/message?type=location-switched"),
+    )
+    .await;
+    assert_eq!(
+        moves["data"][0]["location"]["directory"],
+        destination.to_string_lossy().as_ref()
+    );
+}
+
+#[tokio::test]
+async fn v2_pending_input_survives_rewind_and_is_not_forked_or_listed() {
+    let provider = Provider::start(vec![text_script("Answer", "")]).await;
+    let server = TestServer::start(&provider, json!({})).await;
+    let sid = session(&server).await;
+    let mut events = server.events_at("/api/event").await;
+    post(
+        &server,
+        &format!("/api/session/{sid}/prompt"),
+        json!({"id":"msg_first","text":"First"}),
+    )
+    .await;
+    events.through("session.execution.succeeded").await;
+    post(
+        &server,
+        &format!("/api/session/{sid}/prompt"),
+        json!({"id":"msg_paused","text":"Paused","resume":false}),
+    )
+    .await;
+    let hidden = server
+        .get(&format!("/api/session/{sid}/message/msg_paused"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hidden.status(), 404);
+    let stage = server
+        .post(
+            &format!("/api/session/{sid}/revert/stage"),
+            &json!({"messageID":"msg_paused","files":false}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stage.status(), 404, "a pending input is not a rewind point");
+    let fork = post(&server, &format!("/api/session/{sid}/fork"), json!({})).await;
+    let child = fork["data"]["id"].as_str().unwrap();
+    let boundary = &fork["data"]["fork"]["boundary"];
+    assert_eq!(boundary["type"], "through");
+    assert!(!boundary["messageID"].as_str().unwrap().is_empty());
+    assert_ne!(boundary["messageID"], "msg_paused");
+    let copied = get(&server, &format!("/api/session/{child}/message"))
+        .await
+        .to_string();
+    assert!(
+        !copied.contains("Paused"),
+        "pending input is not copied: {copied}"
+    );
+    post(
+        &server,
+        &format!("/api/session/{sid}/revert/stage"),
+        json!({"messageID":"msg_first","files":false}),
+    )
+    .await;
+    post(
+        &server,
+        &format!("/api/session/{sid}/revert/commit"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        get(&server, &format!("/api/session/{sid}/inbox")).await["data"][0]["id"],
+        "msg_paused"
+    );
+    // A session whose only input is pending has nothing to fork through.
+    let empty = session(&server).await;
+    post(
+        &server,
+        &format!("/api/session/{empty}/prompt"),
+        json!({"text":"Only pending","resume":false}),
+    )
+    .await;
+    let fork = post(&server, &format!("/api/session/{empty}/fork"), json!({})).await;
+    assert!(fork["data"].get("fork").is_none(), "{fork}");
+}
+
+#[tokio::test]
+async fn v2_controls_default_agents_errors_and_attachments_are_validated() {
+    let provider = Provider::start(vec![]).await;
+    let server = TestServer::start(&provider, json!({"default_agent":"plan"})).await;
+    let created = post(
+        &server,
+        "/api/session",
+        json!({"location":{"directory":server.directory}}),
+    )
+    .await;
+    assert_eq!(created["data"]["agent"], "plan");
+    let sid = created["data"]["id"].as_str().unwrap().to_owned();
+    post(
+        &server,
+        &format!("/api/session/{sid}/prompt"),
+        json!({"id":"msg_user_input","text":"Hold","resume":false}),
+    )
+    .await;
+    let conflict = server
+        .post(
+            &format!("/api/session/{sid}/compact"),
+            &json!({"id":"msg_user_input"}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), 409);
+    let malformed = server
+        .client
+        .post(format!("{}/api/session", server.url))
+        .header("content-type", "application/json")
+        .body("{not json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(malformed.status(), 400);
+    assert_eq!(
+        malformed.json::<Value>().await.unwrap()["_tag"],
+        "InvalidRequestError"
+    );
+    let numeric = server
+        .post("/api/session", &json!({"location":{"directory":42}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(numeric.status(), 400);
+    let remote = server
+        .post(
+            &format!("/api/session/{sid}/prompt"),
+            &json!({"text":"See","resume":false,"files":[{"uri":"https://example.com/a.txt","name":"a.txt"}]}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(remote.status(), 400);
+    let receipt = post(
+        &server,
+        &format!("/api/session/{sid}/prompt"),
+        json!({"text":"Read","resume":false,"files":[{"uri":"data:text/plain,hello%20world","name":"a.txt"}]}),
+    )
+    .await;
+    let data = receipt["data"]["payload"]["files"][0]["data"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{receipt}"));
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .unwrap(),
+        b"hello world"
+    );
+}
+
+#[tokio::test]
+async fn v2_agent_alias_keeps_the_task_hook_contract() {
+    let mut provider = Provider::start(vec![
+        tool_script(
+            "subagent",
+            json!({"description":"Child","prompt":"Answer","agent":"general"}),
+            "call_alias",
+        ),
+        text_script("Child result", ""),
+        text_script("Parent result", ""),
+    ])
+    .await;
+    let hook = r#"import json,sys
+r=json.load(sys.stdin);assert r['input']['subagent_type']=='general';print(json.dumps({'set':{'subagent_type':'explore'}}))"#;
+    let server = TestServer::start(
+        &provider,
+        json!({"ocmini":{"hooks":{"version":1,"admissionChainTimeoutMs":5000,"handlers":[
+            {"id":"task-spawn","on":"task.spawn.before","command":[PYTHON,"-S","-c",hook]}
+        ]}}}),
+    )
+    .await;
+    let sid = session(&server).await;
+    let mut events = server.events_at("/api/event").await;
+    post(
+        &server,
+        &format!("/api/session/{sid}/prompt"),
+        json!({"text":"Delegate"}),
+    )
+    .await;
+    events.through("session.execution.succeeded").await;
+    provider.request().await;
+    let child = provider.request().await;
+    assert!(child.to_string().contains("Answer"), "{child}");
+    let parent = provider.request().await;
+    assert!(parent.to_string().contains("Child result"), "{parent}");
+}
+
+#[tokio::test]
+async fn v2_a_delete_refused_for_remote_work_keeps_local_queues() {
+    let (release, gate) = oneshot::channel();
+    let mut stalled = text_script("Child working", "");
+    stalled.gate = Some(gate);
+    let mut provider = Provider::start(vec![stalled, text_script("Queued done", "")]).await;
+    let server = TestServer::start(&provider, json!({})).await;
+    let root = session(&server).await;
+    let child = post(
+        &server,
+        "/api/session",
+        json!({"parentID":root,"model":{"id":"test-model","providerID":"mock"}}),
+    )
+    .await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut events = server.events_at("/api/event").await;
+    post(
+        &server,
+        &format!("/api/session/{child}/prompt"),
+        json!({"text":"Work"}),
+    )
+    .await;
+    events.through("session.text.delta").await;
+    post(
+        &server,
+        &format!("/api/session/{child}/prompt"),
+        json!({"id":"msg_child_queued","text":"Keep me","delivery":"queue"}),
+    )
+    .await;
+    // Another instance is running the root.
+    rusqlite::Connection::open(server.root.path().join(".local/share/ocmini/ocmini.db"))
+    .unwrap()
+    .execute_batch(&format!(
+        "INSERT INTO owner(session_id,instance_id,lease_expires,lease_token) VALUES('{root}','other-instance',9223372036854775000,'other:lease');
+         UPDATE session SET busy=1 WHERE id='{root}';"
+    ))
+    .unwrap();
+    let refused = server
+        .client
+        .delete(format!("{}/api/session/{root}", server.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 409);
+    assert_eq!(
+        get(&server, &format!("/api/session/{child}/inbox")).await["data"][0]["id"],
+        "msg_child_queued",
+        "a refused delete leaves acknowledged work in place"
+    );
+    release.send(()).unwrap();
+    provider.request().await;
+    provider.request().await;
+}
+
+#[tokio::test]
+async fn v2_a_create_retry_completes_a_partial_session_with_its_selections() {
+    let provider = Provider::start(vec![]).await;
+    let server = TestServer::start(&provider, json!({})).await;
+    let body = json!({"id":"ses_partial_create","location":{"directory":server.directory},
+        "model":{"id":"test-model","providerID":"mock","variant":"high"}});
+    post(&server, "/api/session", body.clone()).await;
+    // The first attempt stopped after storing the session row.
+    rusqlite::Connection::open(server.root.path().join(".local/share/ocmini/ocmini.db"))
+        .unwrap()
+        .execute(
+            "DELETE FROM v2_state WHERE session_id='ses_partial_create'",
+            [],
+        )
+        .unwrap();
+    let retried = post(&server, "/api/session", body).await;
+    assert_eq!(retried["data"]["agent"], "build", "{retried}");
+    assert_eq!(retried["data"]["model"]["id"], "test-model", "{retried}");
+    assert_eq!(retried["data"]["model"]["variant"], "high", "{retried}");
+}
+
+#[tokio::test]
+async fn v2_a_prompt_and_a_control_racing_with_one_id_do_not_share_a_receipt() {
+    let provider = Provider::start(vec![]).await;
+    let server = TestServer::start(&provider, json!({})).await;
+    let sid = session(&server).await;
+    for round in 0..10 {
+        let id = format!("msg_race_{round}");
+        let prompt = server
+            .post(
+                &format!("/api/session/{sid}/prompt"),
+                &json!({"id":id,"text":"Hold","resume":false}),
+            )
+            .send();
+        let compact = server
+            .post(
+                &format!("/api/session/{sid}/compact"),
+                &json!({"id":id,"resume":false}),
+            )
+            .send();
+        let (prompt, compact) = tokio::join!(prompt, compact);
+        let mut statuses = [prompt.unwrap().status(), compact.unwrap().status()];
+        statuses.sort();
+        assert_eq!(statuses, [200, 409], "round {round}");
+    }
+}
+
+#[tokio::test]
+async fn v2_a_retracted_prompt_is_not_a_fork_boundary() {
+    let provider = Provider::start(vec![]).await;
+    let server = TestServer::start(&provider, json!({})).await;
+    let sid = session(&server).await;
+    post(
+        &server,
+        &format!("/api/session/{sid}/prompt"),
+        json!({"id":"msg_retracted","text":"Never mind","resume":false}),
+    )
+    .await;
+    let retracted = server
+        .client
+        .delete(format!(
+            "{}/api/session/{sid}/inbox/msg_retracted",
+            server.url
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retracted.status(), 204);
+    for path in ["fork", "revert/stage"] {
+        let response = server
+            .post(
+                &format!("/api/session/{sid}/{path}"),
+                &json!({"before":"msg_retracted","messageID":"msg_retracted","files":false}),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 404, "{path}");
+    }
 }

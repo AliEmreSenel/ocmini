@@ -253,16 +253,12 @@ async fn run(cli: Cli) -> Result<(), types::OperationError> {
                 roots,
             } => {
                 let directory = directory.as_deref().map(sessions::directory).transpose()?;
-                let mut sessions = store::Store::list_sessions_readonly(
+                let sessions = store::Store::list_sessions_readonly(
                     &config::store_path(),
                     directory.as_deref(),
+                    roots,
+                    limit,
                 )?;
-                if roots {
-                    sessions.retain(|s| s.parent_id.is_none());
-                }
-                if let Some(limit) = limit {
-                    sessions.truncate(limit);
-                }
                 if json {
                     println!(
                         "{}",
@@ -296,11 +292,13 @@ async fn run(cli: Cli) -> Result<(), types::OperationError> {
                         .map_err(|e| e.to_string())?
                     );
                 } else {
-                    println!("id:        {}", session.id);
-                    println!("title:     {}", session.title);
-                    println!("directory: {}", session.directory);
+                    // Saved titles, paths and model text reach a real terminal:
+                    // print them without control sequences, as the TUI does.
+                    println!("id:        {}", tsv_field(&session.id));
+                    println!("title:     {}", tsv_field(&session.title));
+                    println!("directory: {}", tsv_field(&session.directory));
                     if let Some(parent) = &session.parent_id {
-                        println!("parent:    {parent}");
+                        println!("parent:    {}", tsv_field(parent));
                     }
                     let total_tokens = session.tokens.input
                         + session.tokens.output
@@ -319,7 +317,12 @@ async fn run(cli: Cli) -> Result<(), types::OperationError> {
                             .lines()
                             .next()
                             .unwrap_or("");
-                        println!("  [{}] {}: {}", message.info.id, message.info.role, preview);
+                        println!(
+                            "  [{}] {}: {}",
+                            tsv_field(&message.info.id),
+                            tsv_field(&message.info.role),
+                            tsv_field(preview)
+                        );
                     }
                 }
                 Ok(())
@@ -345,7 +348,7 @@ async fn run(cli: Cli) -> Result<(), types::OperationError> {
                     let updated =
                         sessions::update(&app, &session, serde_json::json!({"title": title}))
                             .await?;
-                    println!("{}\t{}", updated.id, updated.title);
+                    println!("{}\t{}", tsv_field(&updated.id), tsv_field(&updated.title));
                     Ok(())
                 })
                 .await
@@ -363,7 +366,12 @@ async fn run(cli: Cli) -> Result<(), types::OperationError> {
                             serde_json::to_string_pretty(&forked).map_err(|e| e.to_string())?
                         );
                     } else {
-                        println!("{}\t{}\t{}", forked.id, forked.title, forked.directory);
+                        println!(
+                            "{}\t{}\t{}",
+                            tsv_field(&forked.id),
+                            tsv_field(&forked.title),
+                            tsv_field(&forked.directory)
+                        );
                     }
                     Ok(())
                 })

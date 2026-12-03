@@ -20,6 +20,9 @@
     busy: new Set(),
     models: [],
     agents: [],
+    // The agent chosen for the next new session; empty leaves it to the
+    // directory's configured default.
+    agentPick: "",
     commands: [],
     skills: [],
     attachments: [],
@@ -87,8 +90,9 @@
     toast(error && error.message ? error.message : String(error), true);
   };
 
-  async function api(method, path, body) {
+  async function api(method, path, body, signal) {
     const init = { method, headers: {}, cache: "no-store" };
+    if (signal) init.signal = signal;
     if (body !== undefined) {
       init.headers["content-type"] = "application/json";
       init.body = JSON.stringify(body);
@@ -119,14 +123,27 @@
     const root = state.dir.endsWith(state.sep) ? state.dir : state.dir + state.sep;
     return path.startsWith(root) ? path.slice(root.length) : path;
   }
+  // Paths follow the server's platform: on a POSIX server a backslash is an
+  // ordinary filename character, and a Windows UNC path keeps both slashes.
+  const windowsPaths = () => state.sep === "\\";
+  const separators = () => (windowsPaths() ? /[\\/]+/ : /\/+/);
   function normalizePath(path) {
     if (!path) return "";
     const sep = state.sep || "/";
-    const winDrive = path.match(/^([A-Za-z]:)[\\/]?/);
-    const prefix = winDrive ? winDrive[1] + sep : path.startsWith("/") || path.startsWith("\\") ? sep : "";
-    const rest = winDrive ? path.slice(winDrive[0].length) : prefix ? path.replace(/^[\\/]+/, "") : path;
+    let prefix = "";
+    let rest = path;
+    if (windowsPaths()) {
+      const unc = path.match(/^[\\/]{2}(?=[^\\/])/);
+      const drive = path.match(/^([A-Za-z]:)[\\/]?/);
+      if (unc) { prefix = "\\\\"; rest = path.slice(2); }
+      else if (drive) { prefix = drive[1] + sep; rest = path.slice(drive[0].length); }
+      else if (/^[\\/]/.test(path)) { prefix = sep; rest = path.replace(/^[\\/]+/, ""); }
+    } else if (path.startsWith("/")) {
+      prefix = "/";
+      rest = path.replace(/^\/+/, "");
+    }
     const parts = [];
-    for (const part of rest.split(/[\\/]+/)) {
+    for (const part of rest.split(separators())) {
       if (!part || part === ".") continue;
       if (part === "..") {
         if (parts.length && parts[parts.length - 1] !== "..") parts.pop();
@@ -139,16 +156,27 @@
   }
   function join(dir, name) {
     if (isAbsolute(name)) return normalizePath(name);
-    return normalizePath(dir.replace(/[\\/]+$/, "") + state.sep + name);
+    return normalizePath(dir.replace(windowsPaths() ? /[\\/]+$/ : /\/+$/, "") + state.sep + name);
   }
-  const isAbsolute = (path) => /^([A-Za-z]:)?[\\/]/.test(path);
+  const isAbsolute = (path) => (windowsPaths() ? /^([A-Za-z]:)?[\\/]/.test(path) : path.startsWith("/"));
   // Tools accept paths relative to the session directory; the file API needs absolute ones.
   const resolve = (path) => (isAbsolute(path) ? normalizePath(path) : join(state.dir, path));
   // Paths are truncated from the left with direction: rtl; LRI..PDI keeps the whole text LTR.
   const ltr = (text) => "\u2066" + text + "\u2069";
-  const basename = (path) => path.split(/[\\/]/).filter(Boolean).pop() || path;
+  const basename = (path) => path.split(separators()).filter(Boolean).pop() || path;
   function fileUri(path) {
-    const parts = path.replace(/\\/g, "/").split("/").map(encodeURIComponent).join("/");
+    if (windowsPaths()) {
+      // Canonical Windows paths are verbatim (\\?\C:\x or \\?\UNC\host\share);
+      // a file URL names the drive or host directly.
+      path = path.replace(/^[\\/]{2}\?[\\/]UNC[\\/]/i, "\\\\").replace(/^[\\/]{2}\?[\\/](?=[A-Za-z]:)/, "");
+    }
+    const slashed = windowsPaths() ? path.replace(/\\/g, "/") : path;
+    if (windowsPaths() && slashed.startsWith("//")) {
+      // \\server\share\file is file://server/share/file.
+      return "file:" + slashed.split("/").map((part, index) => (index < 2 ? part : encodeURIComponent(part))).join("/");
+    }
+    // A drive letter keeps its colon: "C%3A" is not a drive to URL parsers.
+    const parts = slashed.split("/").map(encodeURIComponent).join("/").replace(/^(\/?[A-Za-z])%3A(?=\/|$)/, "$1:");
     return "file://" + (parts.startsWith("/") ? "" : "/") + parts;
   }
   function ago(ms) {
@@ -199,9 +227,13 @@
   }
   const LIST = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
   const blockStart = (line) => /^\s*(```|~~~|#{1,6}\s|>|([-*+]|\d+[.)])\s)/.test(line) || /^\s*(---+|\*\*\*+|___+)\s*$/.test(line);
+  // Besides the blocks, records the last complete blank line at top level:
+  // nothing after it can change the blocks before it.
   function markdownBlocks(source) {
     const lines = String(source).split("\n");
     const out = [];
+    out.stableLine = -1;
+    out.stableCount = 0;
     for (let i = 0; i < lines.length; ) {
       const line = lines[i];
       const fence = line.match(/^\s*(`{3,}|~{3,})\s*([^\s`]*)/);
@@ -250,7 +282,14 @@
         out.push("<" + tag + ">" + items.map((t) => "<li>" + markdown(t).replace(/^<p>([\s\S]*)<\/p>$/, "$1") + "</li>").join("") + "</" + tag + ">");
         continue;
       }
-      if (!line.trim()) { i++; continue; }
+      if (!line.trim()) {
+        if (i < lines.length - 1) {
+          out.stableLine = i;
+          out.stableCount = out.length;
+        }
+        i++;
+        continue;
+      }
       const para = [];
       for (; i < lines.length && lines[i].trim() && !(para.length && blockStart(lines[i])); i++) para.push(inline(lines[i]));
       out.push("<p>" + para.join("<br>") + "</p>");
@@ -260,8 +299,21 @@
   function markdown(source) {
     return markdownBlocks(source).join("");
   }
+  // A streamed answer only grows: reuse the blocks of its settled prefix and
+  // parse just the part after the last top-level blank line.
+  function streamedBlocks(target, text) {
+    const cache = target._md && text.startsWith(target._md.prefix) ? target._md : { prefix: "", stable: [] };
+    const rest = text.slice(cache.prefix.length);
+    const tail = markdownBlocks(rest);
+    target._md = cache;
+    if (tail.stableLine >= 0) {
+      const settled = rest.split("\n").slice(0, tail.stableLine + 1).join("\n") + "\n";
+      target._md = { prefix: cache.prefix + settled, stable: cache.stable.concat(tail.slice(0, tail.stableCount)) };
+    }
+    return cache.stable.concat(tail);
+  }
   function updateMarkdown(target, text) {
-    const next = markdownBlocks(text || "");
+    const next = streamedBlocks(target, text || "");
     const prev = target._blocks;
     if (!prev || prev.length !== target.children.length) {
       target.innerHTML = next.join("");
@@ -283,20 +335,45 @@
   }
 
   // ---------- sessions ----------
+  // Each fresh listing (project, scope, search, filter) starts a generation;
+  // a page that arrives after a newer listing started belongs to another list.
+  let sessionListing = 0;
+  // The generation the cursor continues.
+  let cursorListing = 0;
+  let cursorQuery;
+  const sessionListParams = () => ({
+    directory: state.scope === "project" ? state.dir : null,
+    parentID: "null",
+    archived: state.showArchived ? "true" : "false",
+    limit: 50,
+    search: $("#session-search").value.trim(),
+  });
   async function loadSessions(append = false) {
-    const search = $("#session-search").value.trim();
-    const params = append && state.sessionCursor
-      ? { cursor: state.sessionCursor }
-      : {
-          directory: state.scope === "project" ? state.dir : null,
-          parentID: "null",
-          archived: state.showArchived ? "true" : "false",
-          limit: 50,
-          search,
-        };
-    const result = await api("GET", "/api/session?" + q(params));
-    state.sessions = append ? state.sessions.concat(result.data) : result.data;
+    const query = q(sessionListParams());
+    const paging = append && state.sessionCursor;
+    // While a newer listing loads, the cursor belongs to the list it replaces.
+    if (paging && (cursorListing !== sessionListing || cursorQuery !== query)) return;
+    const listing = paging ? sessionListing : ++sessionListing;
+    const cursor = paging ? state.sessionCursor : null;
+    if (!paging && cursorQuery !== query && (state.sessions.length || state.sessionCursor)) {
+      state.sessions = [];
+      state.sessionCursor = null;
+      renderSessions();
+    }
+    let result;
+    try {
+      result = await api("GET", "/api/session?" + (paging ? q({ cursor }) : query));
+    } catch (error) {
+      if (!paging && listing === sessionListing && cursorQuery === query) cursorListing = listing;
+      throw error;
+    }
+    if (listing !== sessionListing || q(sessionListParams()) !== query) return;
+    // Two clicks on More fetch the same page; only the first one appends.
+    if (paging && cursor !== state.sessionCursor) return;
+    state.sessions = paging ? state.sessions.concat(result.data) : result.data;
     state.sessionCursor = result.cursor && result.cursor.next;
+    cursorListing = listing;
+    cursorQuery = query;
     const current = state.session && state.sessions.find((s) => s.id === state.sid);
     if (current && current.title !== state.session.title) {
       state.session.title = current.title;
@@ -390,9 +467,11 @@
     } catch (error) { fail(error); }
   }
   async function unarchiveSession(s) {
-    await api("PATCH", sessionPath(s.id), { archived: false }).catch(fail);
-    toast("Unarchived " + (s.title || s.id));
-    reloadSessions();
+    try {
+      await api("PATCH", sessionPath(s.id), { archived: false });
+      toast("Unarchived " + (s.title || s.id));
+      reloadSessions();
+    } catch (error) { fail(error); }
   }
   async function deleteSession(s) {
     if (!confirm(`Delete "${s.title}" and its subagent sessions? This cannot be undone.`)) return;
@@ -403,10 +482,16 @@
     } catch (error) { fail(error); }
   }
 
+  // Events arriving during an open are replayed on top of its snapshot.
+  let loading = null;
+  let openGeneration = 0;
   function clearSession() {
+    openGeneration++;
+    loading = null;
     stopWatching();
     state.sid = null;
     state.session = null;
+    state.agentPick = "";
     state.messages = [];
     state.byId.clear();
     state.pending.clear();
@@ -418,9 +503,6 @@
     renderAll();
   }
 
-  // Events for a session arriving while its snapshot loads are replayed on top of
-  // it; otherwise the snapshot would erase anything that happened in between.
-  let loading = null;
   async function openSession(sid) {
     if (narrow()) $("#app").classList.remove("sidebar-open");
     showView("chat");
@@ -437,6 +519,9 @@
     history.replaceState(null, "", "#" + sid);
     const buffer = { sid, events: [] };
     loading = buffer;
+    // Only the latest request may apply its snapshot or report its failure.
+    const generation = ++openGeneration;
+    const stale = () => state.sid !== sid || generation !== openGeneration;
     try {
       const [session, page, permissions, forms, inbox, active] = await Promise.all([
         api("GET", sessionPath(sid)),
@@ -446,17 +531,22 @@
         api("GET", sessionPath(sid, "/inbox")),
         api("GET", "/api/session/active"),
       ]);
-      if (state.sid !== sid) {
+      if (stale()) {
         if (loading === buffer) loading = null;
         return;
       }
       state.session = session.data;
       if (session.data.location && session.data.location.directory !== state.dir) {
-        await setDirectory(session.data.location.directory, true);
+        await setDirectory(session.data.location.directory, true, () => !stale());
+        if (stale()) {
+          if (loading === buffer) loading = null;
+          return;
+        }
       }
       state.messages = [];
       state.byId.clear();
       for (const m of page.data.slice().reverse()) addMessage(m);
+      watchLatest = page.data[0]?.id ?? null;
       syncPromptHistory();
       state.olderCursor = page.cursor && page.cursor.next;
       state.pending.clear();
@@ -470,9 +560,10 @@
       if (loading === buffer) loading = null;
       for (const event of buffer.events) handle(event);
       scrollToBottom(true);
-      watchRemote(sid);
+      if (!stale()) watchRemote(sid);
     } catch (error) {
       if (loading === buffer) loading = null;
+      if (stale()) return;
       if (error.status === 404) {
         clearSession();
         toast("That session no longer exists", true);
@@ -480,10 +571,12 @@
     }
   }
   async function loadOlder() {
-    if (!state.olderCursor || !state.sid) return;
+    if (!state.olderCursor || !state.sid || loading) return;
     const sid = state.sid;
-    const page = await api("GET", sessionPath(sid, "/message?" + q({ cursor: state.olderCursor, limit: 80 })));
-    if (sid !== state.sid) return;
+    const cursor = state.olderCursor;
+    const generation = openGeneration;
+    const page = await api("GET", sessionPath(sid, "/message?" + q({ cursor, limit: 80 })));
+    if (generation !== openGeneration || cursor !== state.olderCursor) return;
     const box = $("#transcript");
     const height = box.scrollHeight;
     const older = page.data.slice().reverse().filter((m) => !state.byId.has(m.id));
@@ -505,28 +598,41 @@
 
   async function ensureSession() {
     if (state.sid) return state.sid;
-    const body = { location: { directory: state.dir }, agent: $("#agent").value || "build" };
+    const generation = openGeneration;
+    // Without a selection the server applies the directory's default agent.
+    const body = { location: { directory: state.dir } };
+    if (state.agentPick) body.agent = state.agentPick;
     if (state.selection) body.model = state.selection;
     if (state.sandboxPick) body.sandbox = state.sandboxPick;
     const created = await api("POST", "/api/session", body);
-    state.sid = created.data.id;
+    const sid = created.data.id;
+    reloadSessions();
+    // The prompt still belongs in the session it created. Leave any later
+    // project or session selection in view.
+    if (generation !== openGeneration || body.location.directory !== state.dir) return sid;
+    state.sid = sid;
     state.session = created.data;
     state.sandboxPick = "";
-    loadSessionSandbox(state.sid);
-    history.replaceState(null, "", "#" + state.sid);
-    reloadSessions();
+    state.agentPick = "";
+    loadSessionSandbox(sid);
+    history.replaceState(null, "", "#" + sid);
     renderAll();
-    return state.sid;
+    watchRemote(sid);
+    return sid;
   }
 
   // ---------- catalogs ----------
+  // Catalogs belong to a workspace: a response for one the page has since
+  // left is dropped instead of replacing the current workspace's catalogs.
   async function loadCatalogs() {
+    const dir = state.dir;
     const [models, agents, commands, skills] = await Promise.allSettled([
       api("GET", "/api/model?" + located()),
       api("GET", "/api/agent?" + located()),
       api("GET", "/api/command?" + located()),
       api("GET", "/api/skill?" + located()),
     ]);
+    if (dir !== state.dir) return;
     state.models = models.status === "fulfilled" ? models.value.data : [];
     if (models.status === "rejected") toast("Models: " + models.reason.message, true);
     state.agents = agents.status === "fulfilled" ? agents.value.data.filter((a) => a.mode !== "subagent" && !a.hidden) : [];
@@ -551,11 +657,15 @@
   }
   function renderSelectors() {
     const agent = $("#agent");
-    const selectedAgent = (state.session && state.session.agent) || agent.value || "build";
+    // Before a session exists, an untouched selector leaves the choice to the
+    // directory's configured default agent, as the model selector does.
+    const selectedAgent = state.session ? state.session.agent || "build" : state.agentPick;
     const agents = state.agents.length ? state.agents : [{ id: "build", name: "build" }];
-    agent.replaceChildren(...agents.map((a) => h("option", { value: a.id, text: a.name, title: a.description || "" })));
+    const options = agents.map((a) => h("option", { value: a.id, text: a.name, title: a.description || "" }));
+    if (!state.session) options.unshift(h("option", { value: "", text: "Default agent" }));
+    agent.replaceChildren(...options);
     agent.value = selectedAgent;
-    if (agent.value !== selectedAgent) {
+    if (selectedAgent && agent.value !== selectedAgent) {
       agent.append(h("option", { value: selectedAgent, text: selectedAgent }));
       agent.value = selectedAgent;
     }
@@ -586,22 +696,26 @@
   }
   async function selectModel() {
     const key = $("#model").value;
+    const sid = state.sid;
+    const generation = openGeneration;
+    const current = () => generation === openGeneration && sid === state.sid;
+    if (sid && state.session?.id !== sid) return;
     if (!key) {
       state.selection = null;
       store.remove("model");
-      if (state.sid) {
+      if (sid) {
         try {
           const def = await api("GET", "/api/model/default?" + located());
           if (def && def.data) {
             const selection = { providerID: def.data.providerID, id: def.data.id };
-            await api("POST", sessionPath(state.sid, "/model"), { model: selection });
-            if (state.session) state.session.model = selection;
+            await api("POST", sessionPath(sid, "/model"), { model: selection });
+            if (current()) state.session.model = selection;
           } else {
             toast("No default model configured", true);
           }
         } catch (error) { fail(error); }
       }
-      renderSelectors();
+      if (current()) renderSelectors();
       return;
     }
     const found = state.models.find((m) => modelKey(m) === key);
@@ -610,24 +724,30 @@
     const variant = $("#variant").value;
     if (variant && (found.variants || []).some((v) => v.id === variant)) selection.variant = variant;
     try {
-      if (state.sid) {
-        await api("POST", sessionPath(state.sid, "/model"), { model: selection });
-        if (state.session) state.session.model = selection;
-      }
+      if (sid) await api("POST", sessionPath(sid, "/model"), { model: selection });
+      if (!current()) return;
+      if (sid) state.session.model = selection;
       state.selection = selection;
       store.set("model", JSON.stringify(selection));
     } catch (error) { fail(error); }
-    renderSelectors();
+    if (current()) renderSelectors();
   }
   async function selectAgent() {
     const agent = $("#agent").value;
-    if (!state.sid) return;
+    const sid = state.sid;
+    if (!sid) {
+      state.agentPick = agent;
+      return;
+    }
+    if (state.session?.id !== sid) return;
+    const generation = openGeneration;
+    const current = () => generation === openGeneration && sid === state.sid;
     try {
-      await api("POST", sessionPath(state.sid, "/agent"), { agent });
-      if (state.session) state.session.agent = agent;
+      await api("POST", sessionPath(sid, "/agent"), { agent });
+      if (current()) state.session.agent = agent;
     } catch (error) {
       fail(error);
-      renderSelectors();
+      if (current()) renderSelectors();
     }
   }
 
@@ -814,6 +934,9 @@
       case "agent-switched":
         node = h("div", { class: "notice", text: "Agent: " + m.agent });
         break;
+      case "location-switched":
+        node = h("div", { class: "notice", text: "Moved to " + ((m.location && m.location.directory) || "") });
+        break;
       case "notice":
         node = h("div", { class: "notice" + (m.error ? " error" : ""), text: m.text });
         break;
@@ -999,12 +1122,20 @@
             if (message != null) replyPermission(p, "reject", message);
           } }))));
     }
+    // A form's answers live in its DOM; keep the node while the form is open.
     for (const form of state.forms.values()) {
       if (form.sessionID !== state.sid) continue;
-      cards.push(renderForm(form));
+      let node = formNodes.get(form.id);
+      if (!node) {
+        node = renderForm(form);
+        formNodes.set(form.id, node);
+      }
+      cards.push(node);
     }
+    for (const id of [...formNodes.keys()]) if (!state.forms.has(id)) formNodes.delete(id);
     box.replaceChildren(...cards);
   }
+  const formNodes = new Map();
   async function replyPermission(p, decision, message) {
     const body = { decision };
     if (message) body.message = message;
@@ -1070,47 +1201,70 @@
 
   // ---------- watching another process ----------
   // Live events cover only this server. A session run by another ocmini process
-  // (such as T3's own server) is followed through its saved history instead,
-  // only while it is open here and running there.
+  // (such as T3's own server) is followed through its saved history instead.
   let watchTimer = 0;
   let watchSignature = "";
+  let watchLatest = null;
   function stopWatching() {
     clearTimeout(watchTimer);
     watchTimer = 0;
     watchSignature = "";
+    watchLatest = null;
     if (state.remote) {
       state.remote = false;
       renderStatus();
     }
   }
-  async function watchRemote(sid) {
-    if (sid !== state.sid) return;
-    if (state.busy.has(sid)) return stopWatching();
+  // Checks keep running while the session is open, so work another process
+  // starts later is noticed too; a failed check is retried.
+  async function watchRemote(sid, generation = openGeneration) {
+    const current = () => sid === state.sid && generation === openGeneration;
+    if (!current()) return;
+    clearTimeout(watchTimer);
+    const again = (ms) => {
+      if (current()) watchTimer = setTimeout(() => watchRemote(sid, generation), ms);
+    };
+    if (document.hidden) return again(5000);
+    if (state.busy.has(sid)) {
+      if (state.remote) {
+        state.remote = false;
+        watchSignature = "";
+        renderStatus();
+      }
+      return again(5000);
+    }
     let status;
     try {
       status = await api("GET", "/web/api/session/" + encodeURIComponent(sid) + "/status");
     } catch {
-      return;
+      return again(5000);
     }
-    if (sid !== state.sid) return;
+    if (!current()) return;
+    if (state.busy.has(sid)) return again(5000);
     if (!(status.busy && !status.local)) {
       if (state.remote) {
         stopWatching();
-        openSession(sid);
+        return openSession(sid);
       }
-      return;
+      // The visible transcript can change even if both status checks see
+      // idle. Compare against the page we actually applied.
+      if (!status.busy && (status.latestMessageID ?? null) !== watchLatest) {
+        await refreshHistory(sid, current).catch(() => {});
+      }
+      return again(5000);
     }
     if (!state.remote) {
       state.remote = true;
       renderStatus();
     } else {
-      await refreshHistory(sid).catch(() => {});
+      await refreshHistory(sid, current).catch(() => {});
     }
-    watchTimer = setTimeout(() => watchRemote(sid), 2000);
+    again(2000);
   }
-  async function refreshHistory(sid) {
+  async function refreshHistory(sid, current) {
     const page = await api("GET", sessionPath(sid, "/message?order=desc&limit=80"));
-    if (sid !== state.sid) return;
+    if (!current() || state.busy.has(sid)) return;
+    watchLatest = page.data[0]?.id ?? null;
     const signature = JSON.stringify(page.data);
     if (signature === watchSignature) return;
     watchSignature = signature;
@@ -1124,14 +1278,27 @@
     const freshIds = new Set(fresh.map((m) => m.id));
     const overlap = state.messages.findIndex((m) => freshIds.has(m.id));
     const keptOlder = overlap > 0 ? state.messages.slice(0, overlap) : [];
+    // Keep browser-only cards and event notices next to their saved messages.
+    const localAfter = new Map();
+    let anchor = null;
+    for (const m of state.messages.slice(keptOlder.length)) {
+      if (freshIds.has(m.id)) anchor = m.id;
+      else if (m.type === "info-card" || m.type === "notice") {
+        if (!localAfter.has(anchor)) localAfter.set(anchor, []);
+        localAfter.get(anchor).push(m);
+      }
+    }
     state.messages = [];
     state.byId.clear();
     for (const m of keptOlder) addMessage(m);
+    for (const m of localAfter.get(null) || []) addMessage(m);
     for (const m of fresh) {
+      state.pending.delete(m.id);
       (m.content || []).forEach((b, idx) => {
         if (b && open.has(b.id ? "id:" + b.id : m.id + ":" + idx)) b.open = true;
       });
       addMessage(m);
+      for (const local of localAfter.get(m.id) || []) addMessage(local);
     }
     if (!keptOlder.length) state.olderCursor = page.cursor && page.cursor.next;
     stick = nearBottom();
@@ -1258,8 +1425,17 @@
     renderAttachments();
   }
 
+  let submitting = false;
+  // The last prompt sent without an acknowledgment, and its ID.
+  let unacknowledged = null;
+  const sameAttempt = (a, b) =>
+    !!a && a.sid === b.sid && a.text === b.text && a.delivery === b.delivery &&
+    a.attachments.length === b.attachments.length && a.attachments.every((x, i) => x === b.attachments[i]) &&
+    a.skills.length === b.skills.length && a.skills.every((x, i) => x === b.skills[i]);
   async function submit(e) {
     if (e) e.preventDefault();
+    // Enter submits directly; a prompt already on its way is not sent again.
+    if (submitting) return;
     const input = $("#input");
     const text = input.value;
     if (!text.trim() && !state.attachments.length && !state.selectedSkills.length) return;
@@ -1286,42 +1462,63 @@
     }
     const send = $("#send");
     send.disabled = true;
+    submitting = true;
+    // Only what this submission sends is cleared when it is acknowledged;
+    // a draft typed or files attached meanwhile stay.
+    const generation = openGeneration;
+    const delivery = $("#delivery").value;
+    const command = slash && state.commands.some((c) => c.name === slash[1]);
+    const sentAttachments = state.attachments.slice();
+    const sentSkills = state.selectedSkills.slice();
     try {
       const sid = await ensureSession();
-      const delivery = $("#delivery").value;
       if (slash && slash[1] === "compact") {
         await api("POST", sessionPath(sid, "/compact"), slash[2] ? { ocminiFocus: slash[2] } : {});
-      } else if (slash && state.commands.some((c) => c.name === slash[1])) {
+      } else if (command) {
         await api("POST", sessionPath(sid, "/command"), { name: slash[1], text: slash[2] || "", delivery });
       } else {
-        const body = { text, delivery };
-        if (state.attachments.length) body.files = state.attachments.map((a) => ({ uri: a.uri, name: a.name }));
-        if (state.selectedSkills.length) body.skills = state.selectedSkills.map((id) => ({ id }));
+        // The ID makes a retry return the original receipt. A send whose
+        // acknowledgment was lost may have been admitted, so sending the
+        // same draft again reuses its ID instead of running it twice.
+        const attempt = { sid, text, delivery, attachments: sentAttachments, skills: sentSkills };
+        const id = sameAttempt(unacknowledged, attempt)
+          ? unacknowledged.id
+          : "msg_web_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+        unacknowledged = { ...attempt, id };
+        const body = { id, text, delivery };
+        if (sentAttachments.length) body.files = sentAttachments.map((a) => ({ uri: a.uri, name: a.name }));
+        if (sentSkills.length) body.skills = sentSkills.map((id) => ({ id }));
         const receipt = await api("POST", sessionPath(sid, "/prompt"), body);
+        unacknowledged = null;
         const item = receipt.data;
         if (item && !state.byId.has(item.id) && sid === state.sid && !delivered.has(item.id)) {
           state.pending.set(item.id, item);
         }
-        state.attachments = [];
-        state.selectedSkills = [];
+        state.attachments = state.attachments.filter((a) => !sentAttachments.includes(a));
+        state.selectedSkills = state.selectedSkills.filter((id) => !sentSkills.includes(id));
         renderAttachments();
       }
-      if (text.trim() && state.promptHistory[state.promptHistory.length - 1] !== text.trim()) {
-        state.promptHistory.push(text.trim());
+      if (input.value === text) {
+        input.value = "";
+        autosize();
+        store.set("draft", "");
       }
-      state.historyIndex = -1;
-      state.historyDraft = "";
-      input.value = "";
-      autosize();
-      store.set("draft", "");
-      stick = true;
-      renderPending();
-      scrollToBottom(true);
+      if (sid === state.sid) {
+        if (text.trim() && state.promptHistory[state.promptHistory.length - 1] !== text.trim()) {
+          state.promptHistory.push(text.trim());
+        }
+        state.historyIndex = -1;
+        state.historyDraft = "";
+        stick = true;
+        renderPending();
+        scrollToBottom(true);
+      }
     } catch (error) {
       fail(error);
     } finally {
+      submitting = false;
       send.disabled = false;
-      input.focus();
+      if (generation === openGeneration) input.focus();
     }
   }
   async function cancelInput(id) {
@@ -1336,15 +1533,19 @@
     await api("POST", sessionPath(state.sid, "/interrupt")).catch(fail);
   }
   async function rewind(m) {
-    if (state.busy.has(state.sid)) return toast("Stop the agent before rewinding", true);
+    // Stage and commit act on the session the message belongs to, even if
+    // another one is selected meanwhile.
+    const sid = state.sid;
+    if (state.busy.has(sid)) return toast("Stop the agent before rewinding", true);
     if (!confirm("Remove this message and everything after it? Files are not restored.")) return;
     try {
-      await api("POST", sessionPath(state.sid, "/revert/stage"), { messageID: m.id, files: false });
-      await api("POST", sessionPath(state.sid, "/revert/commit"));
+      await api("POST", sessionPath(sid, "/revert/stage"), { messageID: m.id, files: false });
+      await api("POST", sessionPath(sid, "/revert/commit"));
+      if (state.sid !== sid) return;
       const input = $("#input");
       if (!input.value.trim()) input.value = m.text || "";
       autosize();
-      await openSession(state.sid);
+      await openSession(sid);
     } catch (error) { fail(error); }
   }
   async function forkSession(before) {
@@ -1498,7 +1699,7 @@
       case "session.unarchived":
         if (type === "session.deleted" && sid === state.sid) clearSession();
         return reloadSessions();
-      case "session.location.changed":
+      case "session.moved":
         if (sid === state.sid) openSession(sid);
         return reloadSessions();
       case "session.renamed": {
@@ -1821,6 +2022,9 @@
       throw error;
     }
     const bytes = await response.arrayBuffer();
+    const head = new Uint8Array(bytes, 0, Math.min(3, bytes.byteLength));
+    // The decoder drops a byte-order mark; remember it so a save keeps it.
+    const bom = head.length === 3 && head[0] === 0xef && head[1] === 0xbb && head[2] === 0xbf;
     let text;
     let readonly = false;
     try {
@@ -1829,7 +2033,18 @@
       text = new TextDecoder("utf-8").decode(bytes);
       readonly = true;
     }
-    return { text, readonly, version: response.headers.get("x-ocmini-version") };
+    // Textareas report line breaks as LF. Keep a file's uniform line ending
+    // for saving, and flag files that would need their mixed endings normalized.
+    const firstEnding = text.match(/\r\n?|\n/)?.[0] || "\n";
+    const mixed = firstEnding === "\r\n" ? /\r(?!\n)|(^|[^\r])\n/.test(text)
+      : firstEnding === "\r" ? text.includes("\n") : text.includes("\r");
+    const lineEnding = mixed ? "\n" : firstEnding;
+    if (text.includes("\r")) text = text.replace(/\r\n?/g, "\n");
+    return { text, readonly, bom, lineEnding, mixed, version: response.headers.get("x-ocmini-version") };
+  }
+  // The bytes a save writes for the editor's text.
+  function encodeText(file, text) {
+    return (file.bom ? "\uFEFF" : "") + (file.lineEnding === "\n" ? text : text.replace(/\n/g, file.lineEnding));
   }
   const opening = new Map();
   async function openFile(path, quiet = false) {
@@ -1847,7 +2062,8 @@
         file = state.files.find((f) => f.path === path);
         if (!file) {
           file = { path, name: basename(path), text: loaded.text, saved: loaded.text, version: loaded.version,
-            diskVersion: loaded.version, readonly: loaded.readonly, dirty: false, scroll: [0, 0], cursor: [0, 0] };
+            diskVersion: loaded.version, readonly: loaded.readonly, bom: loaded.bom, lineEnding: loaded.lineEnding, mixed: loaded.mixed,
+            dirty: false, scroll: [0, 0], cursor: [0, 0] };
           if (loaded.readonly) toast(basename(path) + " is not valid UTF-8; opened read-only", true);
           state.files.push(file);
         }
@@ -1992,28 +2208,37 @@
       insert("\n" + indent);
     }
   }
-  async function save(force = false) {
-    const file = state.active;
+  // A save, and any overwrite confirmed after a conflict, stays bound to the
+  // file and text it started with, whichever tab is active by then.
+  async function save(force = false, target = state.active, captured) {
+    const file = target;
     if (!file || file.readonly) return;
-    stash();
-    const content = file.text;
-    const body = { path: file.path, content };
-    if (!force && !file.missing) body.version = file.version;
+    if (file === state.active) stash();
+    const content = captured === undefined ? file.text : captured;
+    if (file.mixed && !force && !confirm(file.name + " mixes line endings. Saving writes LF line endings throughout.")) return;
+    const body = { path: file.path, content: encodeText(file, content) };
+    if (!force) {
+      // A deleted file is recreated only if nothing else recreated it meanwhile.
+      if (file.missing) body.create = true;
+      else body.version = file.version;
+    }
     try {
       const result = await api("PUT", "/web/api/fs/write", body);
       file.version = result.version;
       file.diskVersion = result.version;
       file.saved = content;
       file.missing = false;
+      file.mixed = false;
       if (state.active === file) file.text = code().value;
       file.dirty = file.text !== file.saved;
       renderTabs();
       toast("Saved " + file.name);
       refreshTree();
     } catch (error) {
-      if (error.status === 409 && error.data && error.data._tag === "FileChangedError") {
-        if (confirm(file.name + " changed on disk since you opened it (perhaps by the agent).\n\nOK overwrites it with your version. Cancel keeps the disk version; use Reload to see it.")) {
-          return save(true);
+      const tag = error.status === 409 && error.data && error.data._tag;
+      if (tag === "FileChangedError" || tag === "FileExistsError") {
+        if (confirm(file.name + (tag === "FileExistsError" ? " was created again on disk since it was deleted." : " changed on disk since you opened it (perhaps by the agent).") + "\n\nOK overwrites it with your version. Cancel keeps the disk version; use Reload to see it.")) {
+          return save(true, file, content);
         }
         return;
       }
@@ -2029,6 +2254,9 @@
       version: loaded.version,
       diskVersion: loaded.version,
       readonly: loaded.readonly,
+      bom: loaded.bom,
+      lineEnding: loaded.lineEnding,
+      mixed: loaded.mixed,
       dirty: false,
       missing: false,
     });
@@ -2079,8 +2307,13 @@
   function recentProjects() {
     try { return JSON.parse(store.get("projects") || "[]"); } catch { return []; }
   }
-  async function setDirectory(dir, keepSession) {
+  // Applies only if no later directory change started meanwhile and the
+  // caller still wants it, so a slow listing cannot switch the workspace
+  // under a newer selection. Returns whether it applied.
+  async function setDirectory(dir, keepSession, wanted = () => true) {
+    const generation = ++directoryGeneration;
     const listing = await api("GET", "/web/api/fs/list?" + q({ path: dir }));
+    if (generation !== directoryGeneration || !wanted()) return false;
     const changed = listing.path !== state.dir;
     state.dir = listing.path;
     store.set("dir", state.dir);
@@ -2089,7 +2322,9 @@
     renderHeader();
     const sessions = changed || state.scope === "project" ? loadSessions().catch(fail) : (renderSessions(), null);
     await Promise.all([sessions, loadCatalogs().catch(fail), loadSandboxChoices(), initTree(listing)]);
+    return true;
   }
+  let directoryGeneration = 0;
   function changeDirectory() {
     const known = [...new Set([state.dir].concat(state.sessions.map(sessionDir), recentProjects()))].filter(Boolean);
     const input = h("input", { type: "text", value: state.dir, "aria-label": "Project directory", spellcheck: "false" });
@@ -2248,14 +2483,27 @@
           onclick: () => { $("#modal").close(); openFile(item.path); },
         })));
     };
+    // A newer query or closing the dialog cancels the search in flight; the
+    // server stops scanning when its client goes away.
+    let controller = null;
     const search = async () => {
+      if (controller) controller.abort();
+      const mine = (controller = new AbortController());
       try {
-        const res = await api("GET", "/web/api/fs/find?" + q({ root: state.dir, query: input.value.trim(), limit: 80 }));
+        const res = await api("GET", "/web/api/fs/find?" + q({ root: state.dir, query: input.value.trim(), limit: 80 }), undefined, mine.signal);
+        if (mine !== controller) return;
         results = res.entries || [];
         selected = 0;
         renderList();
-      } catch (error) { fail(error); }
+      } catch (error) {
+        if (mine === controller && error.name !== "AbortError") fail(error);
+      }
     };
+    $("#modal").addEventListener("close", () => {
+      clearTimeout(timer);
+      if (controller) controller.abort();
+      controller = null;
+    }, { once: true });
     input.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(search, 120); });
     input.addEventListener("keydown", (e) => {
       if (e.key === "ArrowDown") { e.preventDefault(); if (results.length) { selected = (selected + 1) % results.length; renderList(); } }
@@ -2272,11 +2520,15 @@
   // change restarts the session's sandbox at once, which stops its background
   // jobs, so the panel asks first unless sandbox.restart_warning is false.
   async function loadSandboxChoices() {
+    const dir = state.dir;
+    let choices = null;
     try {
-      state.sandboxChoices = await api("GET", "/web/api/sandbox?" + q({ directory: state.dir }));
+      choices = await api("GET", "/web/api/sandbox?" + q({ directory: dir }));
     } catch (error) {
-      state.sandboxChoices = null;
+      choices = null;
     }
+    if (dir !== state.dir) return;
+    state.sandboxChoices = choices;
     renderSandbox();
   }
   async function loadSessionSandbox(sid) {
@@ -2524,7 +2776,7 @@
     "compaction.prune": "Prune old tool output",
   };
   const BOOLEAN_SETTINGS = new Set(["sandbox.restart_warning", "compaction.auto", "compaction.prune"]);
-  async function openSettings(scope = store.get("settingsScope") || "project", initialData = null) {
+  async function openSettings(scope = store.get("settingsScope") || "project", initialData = null, filename = null) {
     let data = initialData;
     if (!data) {
       try {
@@ -2532,7 +2784,9 @@
       } catch (error) { return fail(error); }
     }
     store.set("settingsScope", scope);
-    const file = data.files[scope];
+    const primary = data.files[scope];
+    const earlier = primary.earlier;
+    const file = earlier && filename === basename(earlier.path) ? earlier : primary;
     const values = file.values || {};
     const effective = data.effective || {};
     const sandbox = data.sandbox || {};
@@ -2541,8 +2795,11 @@
     const boolOptions = () => [h("option", { value: "", text: "Not set" }), h("option", { value: "true", text: "On" }), h("option", { value: "false", text: "Off" })];
     const controls = {};
     const initial = {};
+    const locked = new Set(file.locked || []);
+    const inherited = new Set(file.inherited || []);
     const field = (key, options, hint) => {
-      const select = h("select", { id: "set-" + key.replace(".", "-"), disabled: !file.editable }, ...options);
+      if (inherited.has(key)) options[0].textContent = "Use " + basename(earlier.path);
+      const select = h("select", { id: "set-" + key.replace(".", "-"), disabled: !file.editable || locked.has(key) }, ...options);
       const raw = values[key];
       const value = raw == null ? "" : typeof raw === "object" ? (raw.preset || "") : String(raw);
       select.value = value;
@@ -2550,12 +2807,16 @@
       controls[key] = select;
       initial[key] = select.value;
       return h("div", { class: "field" }, h("label", { for: select.id, text: SETTING_LABELS[key] }), select,
-        hint ? h("div", { class: "hint", text: hint }) : null);
+        hint ? h("div", { class: "hint", text: hint }) : null,
+        locked.has(key) ? h("div", { class: "hint", text: "Set in " + file.lockedBy }) : null);
     };
     const eff = (v) => (v === "" || v == null ? "none" : String(v));
     const scopeButtons = h("div", { class: "row scope" }, ...["project", "global"].map((name) =>
       h("button", { type: "button", class: name === scope ? "active" : "", text: name === "project" ? "This project" : "Global",
         onclick: () => openSettings(name) })));
+    const fileButtons = earlier ? h("div", { class: "row scope" }, ...[earlier, primary].map((choice) =>
+      h("button", { type: "button", class: choice === file ? "active" : "", text: basename(choice.path),
+        onclick: () => openSettings(scope, data, basename(choice.path)) }))) : null;
     const save = async () => {
       const set = {};
       for (const [key, select] of Object.entries(controls)) {
@@ -2565,13 +2826,15 @@
       }
       if (!Object.keys(set).length) return toast("No changes to save");
       try {
-        const updated = await api("PATCH", "/web/api/config", { scope, directory: state.dir, set });
+        const name = basename(file.path);
+        const updated = await api("PATCH", "/web/api/config", { scope, directory: data.directory, file: name, set });
         toast("Settings saved");
+        if (state.dir !== data.directory) return;
         if (updated && updated.sandbox) {
           state.sandboxChoices = updated.sandbox;
           renderSandbox();
         }
-        openSettings(scope, updated);
+        openSettings(scope, updated, name);
       } catch (error) { fail(error); }
     };
     const openConfig = async () => {
@@ -2585,8 +2848,9 @@
     };
     modal("Settings", h("div", {},
       scopeButtons,
+      fileButtons,
       h("p", { class: "note" }, "Saved in ", h("code", { text: file.path }), file.exists ? "" : " (created on save)", ". ",
-        scope === "project" ? "Project settings override global ones for " + state.dir + "." : "Global settings apply to every project."),
+        scope === "project" ? "Project settings override global ones for " + data.directory + "." : "Global settings apply to every project."),
       data.error ? h("div", { class: "error", text: "Current configuration error: " + data.error }) : null,
       file.editable ? null : h("div", { class: "error", text: "This file uses JSONC comments or is not plain JSON; edit it directly to keep its formatting." }),
       field("model", modelOptions(), "In effect: " + eff(effective.model)),

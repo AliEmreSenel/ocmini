@@ -32,6 +32,7 @@ impl IntoResponse for OperationError {
             }
             FailureKind::NotFound => (StatusCode::NOT_FOUND, "NotFoundError"),
             FailureKind::Busy => (StatusCode::CONFLICT, "SessionBusyError"),
+            FailureKind::Conflict => (StatusCode::CONFLICT, "ConflictError"),
             FailureKind::HookReentry => (StatusCode::CONFLICT, "HookReentryError"),
             _ => (StatusCode::BAD_GATEWAY, "UnknownError"),
         };

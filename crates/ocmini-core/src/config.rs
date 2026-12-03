@@ -109,7 +109,19 @@ impl CompactionCfg {
         self.auto.unwrap_or(true)
     }
 
+    /// Tokens a request may use before proactive compaction. `None` when the
+    /// window is unknown or the reserve leaves no room, so compaction waits for
+    /// overflow recovery instead of running after every step.
     pub fn usable(&self, context: Option<u64>, input: Option<u64>, output: u64) -> Option<u64> {
+        self.headroom(context, input, output)
+            .filter(|usable| *usable > 0)
+    }
+
+    /// Tokens a request may use in a known window, which can be 0 when the
+    /// reserve takes all of it; `None` only when the window is unknown. A
+    /// compaction sizes its own request from this: a full small window
+    /// still calls for a small summary request, not an unknown window's.
+    pub fn headroom(&self, context: Option<u64>, input: Option<u64>, output: u64) -> Option<u64> {
         context.filter(|context| *context > 0).map(|context| {
             let window = input.filter(|i| *i > 0).map_or(context, |i| i.min(context));
             if let Some(buffer) = &self.buffer {
@@ -703,9 +715,14 @@ fn collect_hook_source(
     }
 }
 
+/// A configuration file's JSONC text as the loader reads it, before its
+/// values are normalized.
+pub fn parse_jsonc(text: &str) -> Result<Value, String> {
+    serde_json_lenient::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())
+}
+
 fn parse_config(text: &str, source: &str, base: &Path) -> Result<Value, String> {
-    let mut value: Value = serde_json_lenient::from_str(text.trim_start_matches('\u{feff}'))
-        .map_err(|e| format!("invalid config {source}: {e}"))?;
+    let mut value = parse_jsonc(text).map_err(|e| format!("invalid config {source}: {e}"))?;
     if !value.is_object() {
         return Err(format!("config {source} must be a JSON object"));
     }
@@ -975,6 +992,12 @@ mod tests {
         assert_eq!(defaults.compaction.recent_bytes(Some(128_000)), 60_000);
         assert_eq!(defaults.compaction.recent_bytes(Some(4_000)), 8_000);
         assert_eq!(defaults.compaction.usable(Some(0), None, 2_000), None);
+        assert_eq!(defaults.compaction.usable(Some(8_192), None, 32_000), None);
+        assert_eq!(
+            defaults.compaction.headroom(Some(8_192), None, 32_000),
+            Some(0)
+        );
+        assert_eq!(defaults.compaction.headroom(None, None, 32_000), None);
         for config in [
             json!({"subagent_depth":-1}),
             json!({"compaction":{"reserved":-1}}),

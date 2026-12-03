@@ -252,7 +252,17 @@ pub async fn sandbox_state(app: &App, session: &Session) -> Result<Value, Operat
             .unwrap_or(Value::Null);
         value["root"] = json!(session.parent_id.is_none());
         value["rootID"] = json!(root.id);
-        value["busy"] = json!(app.store.is_busy(&root.id)?);
+        // A restart interrupts every session in the tree, so any busy one
+        // warrants the warning.
+        let mut tree = vec![root.id.clone()];
+        let mut at = 0;
+        let mut busy = false;
+        while at < tree.len() && !busy {
+            busy = app.store.is_busy(&tree[at])?;
+            tree.extend(app.store.children(&tree[at])?.into_iter().map(|c| c.id));
+            at += 1;
+        }
+        value["busy"] = json!(busy);
         value["rules"] = json!([]);
         value["summaries"] = json!([]);
         value["effective"] = value["default"].clone();
@@ -293,13 +303,13 @@ pub async fn sandbox_jobs(app: &App, root: &Session) -> Result<usize, OperationE
     Ok(host)
 }
 
-fn prepare_sandbox(app: &App, session: &mut Session) -> Result<(), OperationError> {
+fn save_new_session(app: &App, session: &mut Session) -> Result<(), OperationError> {
     #[cfg(feature = "sandbox")]
-    return crate::blocking::run(|| app.sandbox.prepare(session, app));
+    return crate::blocking::run(|| app.sandbox.create_session(session, app));
     #[cfg(not(feature = "sandbox"))]
     {
         session.sandbox = Some(disabled_sandbox(app, session)?);
-        Ok(())
+        app.store.create_session(session)
     }
 }
 
@@ -310,14 +320,16 @@ fn disabled_sandbox(app: &App, session: &Session) -> Result<Value, OperationErro
             "Sandbox startup refused: this binary was built without the sandbox feature",
         )
     };
+    // The full build keeps a session's switchable rules while its sandbox is
+    // off; they stay saved for a build that can apply them.
     let is_off = |value: &Value| {
-        value.as_object().is_some_and(|o| o.len() == 2)
-            && value["preset"].as_str().is_some_and(|s| {
-                !s.is_empty()
-                    && s.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            })
-            && value["config"] == json!({"off":true})
+        value.as_object().is_some_and(|o| {
+            o.len() == 2 || (o.len() == 3 && o.get("rules").is_some_and(Value::is_array))
+        }) && value["preset"].as_str().is_some_and(|s| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        }) && value["config"] == json!({"off":true})
     };
     let mut parent = session.parent_id.clone();
     let mut inherited = None;
@@ -402,8 +414,7 @@ pub async fn create(
         .input;
     apply_public_fields(&mut session, &input, true)?;
     validate_parent(&app, &session)?;
-    prepare_sandbox(&app, &mut session)?;
-    app.store.create_session(&session)?;
+    save_new_session(&app, &mut session)?;
     app.hooks
         .emit(event::Session::Created { info: &session }, &context);
     Ok(session)
@@ -607,7 +618,7 @@ async fn fork_inner(
     app: &App,
     source: &Session,
     boundary: Option<&str>,
-    zero_usage: bool,
+    v2: bool,
 ) -> Result<Session, OperationError> {
     let app = app.for_directory(&source.directory)?;
     if app.store.is_busy(&source.id)? {
@@ -654,24 +665,48 @@ async fn fork_inner(
     }
     fields.extra.clear();
     apply_public_fields(&mut fields, &input, true)?;
-    if app.store.is_busy(&source.id)? {
-        return Err(OperationError::busy("Session is busy"));
-    }
-    let forked = app.store.try_fork(source, boundary)?;
-    let session = app
-        .store
-        .mutate_session(&forked.id, |session| {
-            session.title = fields.title;
-            session.sandbox = fields.sandbox;
-            session.extra.extend(fields.extra);
-            if zero_usage {
-                session.cost = 0.0;
-                session.tokens = crate::types::Tokens::default();
-            }
-            Ok(true)
-        })?
-        .ok_or_else(|| OperationError::not_found("Session not found"))?;
-    start_sandbox(&app, &session)?;
+    let fork = {
+        let mut fork = crate::store::new_fork(source);
+        fork.title = fields.title;
+        fork.sandbox = fields.sandbox;
+        fork.extra.extend(fields.extra);
+        fork
+    };
+    // A v2 fork inherits the source's selections and instructions and records
+    // where it was cut, taken from the same snapshot as the copied history.
+    let save = |fork| {
+        app.store
+            .try_fork_with(source, boundary, fork, v2, |source_state, history| {
+                let Some(mut state) = source_state else {
+                    return Ok(None);
+                };
+                if let Some(state) = state.as_object_mut() {
+                    for key in ["revert", "outcome", "busy", "idle", "fork"] {
+                        state.remove(key);
+                    }
+                }
+                let cut = match boundary {
+                    Some(id) => Some(json!({"type":"before","messageID":id})),
+                    None => history
+                        .iter()
+                        .rev()
+                        .find(|m| crate::v2::wire::message(m).is_some())
+                        .map(|m| json!({"type":"through","messageID":m.info.id})),
+                };
+                if let Some(cut) = cut {
+                    state["fork"] = json!({"sessionID":source.id,"boundary":cut});
+                }
+                Ok(Some(state))
+            })
+    };
+    #[cfg(feature = "sandbox")]
+    let session = crate::blocking::run(|| app.sandbox.save_fork(fork, &app, save))?;
+    #[cfg(not(feature = "sandbox"))]
+    let session = {
+        let mut fork = fork;
+        fork.sandbox = Some(disabled_sandbox(&app, &fork)?);
+        save(fork)?
+    };
     let created_context =
         json!({"directory":session.directory,"sessionID":session.id,"parentID":session.parent_id});
     app.hooks
@@ -685,6 +720,23 @@ async fn fork_inner(
         &created_context,
     );
     Ok(session)
+}
+
+/// A session and its descendants, parents before children.
+fn tree(store: &Store, root: &Session) -> Result<Vec<Session>, OperationError> {
+    let mut sessions = vec![root.clone()];
+    let mut ids = std::collections::HashSet::from([root.id.clone()]);
+    let mut index = 0;
+    while index < sessions.len() {
+        for child in store.children(&sessions[index].id)? {
+            if !ids.insert(child.id.clone()) {
+                return Err("Session ancestry contains a cycle".into());
+            }
+            sessions.push(child);
+        }
+        index += 1;
+    }
+    Ok(sessions)
 }
 
 pub async fn delete(app: &App, session: &Session) -> Result<(), OperationError> {
@@ -713,18 +765,7 @@ where
     F: FnOnce(Vec<String>) -> Fut,
     Fut: std::future::Future<Output = Result<(), OperationError>>,
 {
-    let mut sessions = vec![session.clone()];
-    let mut ids = std::collections::HashSet::from([session.id.clone()]);
-    let mut index = 0;
-    while index < sessions.len() {
-        for child in app.store.children(&sessions[index].id)? {
-            if !ids.insert(child.id.clone()) {
-                return Err("Session ancestry contains a cycle".into());
-            }
-            sessions.push(child);
-        }
-        index += 1;
-    }
+    let sessions = tree(&app.store, session)?;
     // Cascade vetoes all run before the transaction or process cleanup begins.
     if require_idle_before_hooks {
         for session in &sessions {
@@ -750,21 +791,68 @@ where
             .await?;
     }
     let id_list: Vec<String> = sessions.iter().map(|s| s.id.clone()).collect();
-    stop(id_list.clone()).await?;
-    if !require_idle_before_hooks {
-        for session in &sessions {
-            if app.store.is_busy(&session.id)? {
-                return Err(OperationError::busy("Session or a child session is busy"));
-            }
+    // Hold the whole tree's leases before stopping anything. Stopping local
+    // work cancels its queue, so the delete must not be refused afterwards
+    // because another instance claimed part of the tree meanwhile.
+    app.store.fence(&id_list)?;
+    // Keep the fence through runtime cleanup so a recreated ID cannot start
+    // using resources being removed. It also ends if the request is dropped
+    // while local work stops.
+    struct Unfence<'a>(&'a Store, &'a [String]);
+    impl Drop for Unfence<'_> {
+        fn drop(&mut self) {
+            self.0.unfence(self.1);
         }
     }
-    let v2_events = sessions
-        .iter()
-        .map(|s| app.v2.prepare_delete(s))
-        .collect::<Result<Vec<_>, _>>()?;
-    if !app.store.delete_session_checked(&session.id, &id_list)? {
-        return Err(OperationError::not_found("Session not found"));
+    let _fence = Unfence(&app.store, &id_list);
+    // No session joins a fenced tree. One that joined before the fence
+    // would make the delete fail after stopping work, so refuse it now,
+    // while nothing has been cancelled.
+    let mut fenced: Vec<_> = tree(&app.store, session)?
+        .into_iter()
+        .map(|session| session.id)
+        .collect();
+    let mut expected = id_list.clone();
+    fenced.sort();
+    expected.sort();
+    if fenced != expected {
+        return Err(OperationError::busy(
+            "Session descendants changed during delete hooks; retry deletion",
+        ));
     }
+    let settled = async {
+        // Stopping can outlast a lease. Renew the fence as a drain renews
+        // its own lease, so no other instance takes an idle session of the
+        // tree after its queued input was cancelled here.
+        let stopping = stop(id_list.clone());
+        tokio::pin!(stopping);
+        let mut renew = tokio::time::interval(std::time::Duration::from_secs(20));
+        renew.tick().await;
+        loop {
+            tokio::select! {
+                stopped = &mut stopping => break stopped?,
+                _ = renew.tick() => app.store.renew_fence(&id_list)?,
+            }
+        }
+        app.store.renew_fence(&id_list)?;
+        if !require_idle_before_hooks {
+            for session in &sessions {
+                if app.store.is_busy(&session.id)? {
+                    return Err(OperationError::busy("Session or a child session is busy"));
+                }
+            }
+        }
+        let v2_events = sessions
+            .iter()
+            .map(|s| app.v2.prepare_delete(s))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !app.store.delete_session_checked(&session.id, &id_list)? {
+            return Err(OperationError::not_found("Session not found"));
+        }
+        Ok(v2_events)
+    }
+    .await;
+    let v2_events = settled?;
     for (session, frame) in sessions.iter().zip(v2_events) {
         if let Some(frame) = frame {
             app.v2.deleted(&session.id, frame);

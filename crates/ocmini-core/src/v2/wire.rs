@@ -130,7 +130,15 @@ pub fn receipt(sid: &str, message: &MessageWithParts) -> Result<Value, Operation
 }
 pub fn files(parts: &[Value]) -> Vec<Value> {
     parts.iter().filter(|p|p["type"]=="file").filter_map(|p|{
-        let url=p["url"].as_str()?;let (_,data)=url.strip_prefix("data:")?.split_once(',')?;
+        let url = p["url"].as_str()?;
+        let (header, data) = url.strip_prefix("data:")?.split_once(',')?;
+        // Older records may hold a percent-encoded data URL; project base64.
+        let data = if header.ends_with(";base64") {
+            std::borrow::Cow::Borrowed(data)
+        } else {
+            let (_, url) = crate::attachments::base64_data_url(url).ok()?;
+            std::borrow::Cow::Owned(url.split_once(',')?.1.to_owned())
+        };
         let source=p["ocminiSourceURL"].as_str().map(|uri|json!({"type":"uri","uri":uri})).unwrap_or_else(||json!({"type":"inline"}));
         Some(json!({"data":data,"mime":p["mime"],"source":source,"name":p["filename"].as_str().unwrap_or("attachment")}))
     }).collect()
@@ -176,6 +184,35 @@ pub fn content(part: &Value) -> Option<Value> {
             }
             Some(value)
         }
+        _ => None,
+    }
+}
+/// The record type `message` projects for this header, read from the header
+/// alone. A filtered history read uses it to skip loading other records.
+pub fn message_type(i: &crate::types::MessageInfo) -> Option<&str> {
+    if i.extra.get("ocminiV2Cancelled") == Some(&Value::Bool(true)) {
+        return None;
+    }
+    if let Some(value) = i.extra.get("ocminiV2") {
+        return value["type"].as_str();
+    }
+    if i.extra
+        .get("command")
+        .is_some_and(|v| v == "__ocmini_compact")
+    {
+        return None;
+    }
+    if i.summary == Some(true) || i.agent.as_deref() == Some("compaction") {
+        return Some("compaction");
+    }
+    match i.role.as_str() {
+        "user" => Some(
+            i.extra
+                .get("ocminiV2Input")
+                .and_then(|v| v["kind"].as_str())
+                .unwrap_or("user"),
+        ),
+        "assistant" => Some("assistant"),
         _ => None,
     }
 }

@@ -21,7 +21,8 @@ pub fn from_file(path: &Path) -> Result<Attachment, String> {
     let path = path
         .canonicalize()
         .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
-    let mut file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+    let mut file = crate::tools::files::open_regular(&path)
+        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
     if file.metadata().map_err(|e| e.to_string())?.len() > MAX_BYTES {
         return Err("Attachment exceeds 20 MiB".into());
     }
@@ -57,6 +58,66 @@ pub fn from_file(path: &Path) -> Result<Attachment, String> {
     })
 }
 
+/// An inline `data:` URL in its base64 form, with its media type. Receipts,
+/// history and provider requests then carry the same bytes.
+pub fn base64_data_url(url: &str) -> Result<(String, String), String> {
+    let (header, data) = url
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(','))
+        .ok_or("Malformed attachment data URL")?;
+    let mime = header.split(';').next().unwrap_or_default().trim();
+    let mime = if mime.is_empty() {
+        "application/octet-stream"
+    } else {
+        mime
+    };
+    if header.ends_with(";base64") {
+        // Refuse by length before decoding anything, then validate in
+        // fixed-size pieces: the URL is kept as sent, so the decoded bytes
+        // are never needed whole.
+        if data.len() as u64 > MAX_BYTES.div_ceil(3) * 4 {
+            return Err("Attachment exceeds 20 MiB".into());
+        }
+        let mut buffer = [0u8; 3 * 1024];
+        let mut pieces = data.as_bytes().chunks(4 * 1024).peekable();
+        let mut size = 0;
+        while let Some(piece) = pieces.next() {
+            // Each piece is whole quads, so a piece decodes alone exactly
+            // as it does in place, except that padding may only end the
+            // last one.
+            if pieces.peek().is_some() && piece.contains(&b'=') {
+                return Err("Invalid attachment base64: padding before the end".into());
+            }
+            size += base64::engine::general_purpose::STANDARD
+                .decode_slice(piece, &mut buffer)
+                .map_err(|e| format!("Invalid attachment base64: {e}"))? as u64;
+        }
+        if size > MAX_BYTES {
+            return Err("Attachment exceeds 20 MiB".into());
+        }
+        return Ok((mime.to_owned(), url.to_owned()));
+    }
+    // Validate escapes while checking the decoded size, before allocating
+    // the output. Only a complete escape accounts for three input bytes.
+    let mut input = data.bytes();
+    let mut size = 0;
+    while let Some(byte) = input.next() {
+        if byte == b'%' {
+            for _ in 0..2 {
+                if !input.next().is_some_and(|digit| digit.is_ascii_hexdigit()) {
+                    return Err("Invalid percent escape".into());
+                }
+            }
+        }
+        size += 1;
+        if size > MAX_BYTES {
+            return Err("Attachment exceeds 20 MiB".into());
+        }
+    }
+    let bytes = crate::http::percent_bytes(data)?;
+    Ok((mime.to_owned(), data_url(mime, &bytes)?))
+}
+
 /// Local snapshots and clipboard media use the same inline encoding and byte limit.
 pub fn data_url(mime: &str, bytes: &[u8]) -> Result<String, String> {
     if bytes.len() as u64 > MAX_BYTES {
@@ -86,7 +147,7 @@ fn snapshot_file(part: &mut Value) -> Result<(), String> {
         .map_err(|e| format!("Invalid file URL: {e}"))?
         .to_file_path()
         .map_err(|_| "Invalid local file URL")?;
-    let file = std::fs::File::open(&path)
+    let file = crate::tools::files::open_regular(&path)
         .map_err(|e| format!("Cannot read attachment {}: {e}", path.display()))?;
     let len = file.metadata().map_err(|e| e.to_string())?.len();
     if len > MAX_BYTES {
@@ -183,5 +244,61 @@ mod tests {
         assert!(snapshot(&mut local).unwrap_err().contains("20 MiB"));
         let mut part = json!({"type":"file","mime":"image/png","url":format!("data:image/png;base64,{}", "A".repeat((MAX_BYTES * 2) as usize))});
         assert!(snapshot(&mut part).unwrap_err().contains("20 MiB"));
+    }
+    #[test]
+    fn inline_base64_is_refused_by_length_and_validated_in_pieces() {
+        let bytes: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let url = format!("data:image/png;base64,{encoded}");
+        assert_eq!(
+            base64_data_url(&url).unwrap(),
+            ("image/png".to_owned(), url.clone())
+        );
+        // A bad byte past the first piece is still found.
+        let mut broken = encoded.clone().into_bytes();
+        broken[10_000] = b'*';
+        let broken = format!(
+            "data:image/png;base64,{}",
+            String::from_utf8(broken).unwrap()
+        );
+        assert!(base64_data_url(&broken).unwrap_err().contains("Invalid"));
+        // Padding that ends a piece, with more data after it, is still
+        // padding in the middle.
+        let early = base64::engine::general_purpose::STANDARD.encode([0u8; 3070]);
+        assert_eq!(early.len(), 4096);
+        assert!(early.ends_with("=="));
+        let early = format!("data:image/png;base64,{early}AAAA");
+        assert!(base64::engine::general_purpose::STANDARD
+            .decode(early.split_once(',').unwrap().1)
+            .is_err());
+        assert!(base64_data_url(&early).unwrap_err().contains("padding"));
+        let unpadded = format!("data:image/png;base64,{}", encoded.trim_end_matches('='));
+        if unpadded.len() != url.len() {
+            assert!(base64_data_url(&unpadded).is_err());
+        }
+        let mut oversized = format!(
+            "data:image/png;base64,{}",
+            "A".repeat((MAX_BYTES.div_ceil(3) * 4 + 4) as usize)
+        );
+        assert!(base64_data_url(&oversized).unwrap_err().contains("20 MiB"));
+        // A final unpadded quad can exceed the decoded limit even when
+        // its encoded length is the same as a padded attachment that fits.
+        oversized.truncate(oversized.len() - 4);
+        assert!(matches!(base64_data_url(&oversized), Err(e) if e.contains("20 MiB")));
+        oversized.pop();
+        oversized.push('=');
+        assert!(base64_data_url(&oversized).is_ok());
+        // Percent-encoded data is sized before it is decoded, escapes and all.
+        let mut plain = format!("data:text/plain,{}", "a".repeat(MAX_BYTES as usize + 1));
+        assert!(base64_data_url(&plain).unwrap_err().contains("20 MiB"));
+        plain.push_str("%%");
+        assert!(base64_data_url(&plain).unwrap_err().contains("20 MiB"));
+        let escaped = format!("data:text/plain,{}", "%41".repeat(MAX_BYTES as usize + 1));
+        assert!(base64_data_url(&escaped).unwrap_err().contains("20 MiB"));
+        let fits = format!("data:text/plain,{}", "%41".repeat(1024));
+        assert_eq!(
+            base64_data_url(&fits).unwrap().1,
+            data_url("text/plain", &[b'A'; 1024]).unwrap()
+        );
     }
 }

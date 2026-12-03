@@ -3,6 +3,8 @@ use crate::types::{OperationError, ToolOutput};
 use serde_json::json;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 #[cfg(unix)]
@@ -285,14 +287,78 @@ struct BackgroundJob {
     // None is running; Some(None) is an observed termination without an exit code.
     exit: Option<Option<i32>>,
     exited_at: Option<std::time::Instant>,
+    /// The exited shell, left unreaped while other processes of its group
+    /// run. Until it is reaped its PID, and with it the group's number,
+    /// cannot pass to another process, so the group is only probed or
+    /// signalled while the shell runs or is held here, under the registry lock.
+    held: Option<tokio::process::Child>,
+    /// With no usable procfs, an inherited writer keeps this job owned after
+    /// the shell exits. Only the read end is retained by ocmini.
+    #[cfg(target_os = "linux")]
+    lifetime: Option<OwnedFd>,
+    /// Stops escalating through the group keep the shell held until they
+    /// finish signalling, even where the group cannot be watched.
+    stops: usize,
     done: std::sync::Arc<tokio::sync::Notify>,
 }
 
 #[cfg(unix)]
+impl BackgroundJob {
+    fn finished_exit(&self) -> Option<Option<i32>> {
+        if self.held.is_some() {
+            None
+        } else {
+            self.exit
+        }
+    }
+
+    /// Whether any process of the job remains: a worker can outlive the
+    /// shell that started it. Reap the leader only after the group no longer
+    /// needs it as an identity. No stop can signal its group after reaping.
+    fn alive(&mut self) -> bool {
+        if self.exit.is_none() {
+            return true;
+        }
+        let Some(shell) = &mut self.held else {
+            return false;
+        };
+        match group_state(self.pid) {
+            Group::Running => return true,
+            Group::Unknown if self.stops != 0 => return true,
+            #[cfg(target_os = "linux")]
+            Group::Unknown if self.lifetime.is_some() => {
+                if self
+                    .lifetime
+                    .as_ref()
+                    .is_some_and(|fd| !lifetime_closed(fd))
+                {
+                    return true;
+                }
+                // A descendant can close extra descriptors. Before giving up
+                // the group identity, stop anything without a lifetime writer
+                // that remains in it. The unreaped leader reserves the ID.
+                kill_group(self.pid);
+            }
+            _ => {}
+        }
+        let _ = shell.try_wait();
+        self.held = None;
+        #[cfg(target_os = "linux")]
+        {
+            self.lifetime = None;
+        }
+        false
+    }
+}
+
+#[cfg(unix)]
 fn prune_exited(jobs: &mut Vec<BackgroundJob>, now: std::time::Instant, ttl: Duration) {
-    jobs.retain(|job| {
+    // Retention counts from the shell's exit, but a worker that outlived it
+    // keeps the job registered, so stop and cleanup can still reach it.
+    jobs.retain_mut(|job| {
         job.exited_at
             .is_none_or(|exited_at| now.saturating_duration_since(exited_at) < ttl)
+            || job.alive()
     });
 }
 
@@ -349,12 +415,13 @@ pub fn list_background(session: &str) -> Result<ToolOutput, OperationError> {
         let mut entries = Vec::new();
         let mut lines = Vec::new();
         for job in jobs.iter().filter(|job| job.session == session) {
-            let status = if job.exit.is_some() {
+            let finished = job.finished_exit();
+            let status = if finished.is_some() {
                 "exited"
             } else {
                 "running"
             };
-            let exit = job.exit.flatten();
+            let exit = finished.flatten();
             let elapsed_ms = job
                 .exited_at
                 .unwrap_or(now)
@@ -366,7 +433,7 @@ pub fn list_background(session: &str) -> Result<ToolOutput, OperationError> {
                 .as_deref()
                 .filter(|d| !d.trim().is_empty())
                 .unwrap_or(job.command.as_str());
-            let exit_note = match job.exit {
+            let exit_note = match finished {
                 None => String::new(),
                 Some(Some(code)) => format!(" exit={code}"),
                 Some(None) => " exit=signal".into(),
@@ -430,13 +497,29 @@ fn signal_group(pid: u32, signal: libc::c_int) -> Result<(), std::io::Error> {
     }
 }
 
+/// What a probe of a process group can tell.
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Group {
+    /// A member other than a zombie runs.
+    Running,
+    /// No member runs.
+    Empty,
+    /// The group answers, but nothing here shows whether a member runs.
+    Unknown,
+}
+
 /// Whether any process in group `pgid` is still running. A killed descendant
 /// whose new parent never reaps it, such as PID 1 in many containers, stays a
-/// zombie that still answers `kill(-pgid, 0)` but holds no ports or files.
+/// zombie that still answers `kill(-pgid, 0)` but holds no ports or files;
+/// so does a held shell. Use process information where available to tell
+/// zombies from live members. A signal probe alone cannot do that.
 #[cfg(unix)]
-fn group_running(pgid: u32) -> bool {
+fn group_state(pgid: u32) -> Group {
     if let Err(err) = signal_group(pgid, 0) {
-        return err.raw_os_error() != Some(libc::ESRCH);
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            return Group::Empty;
+        }
     }
     #[cfg(target_os = "linux")]
     if let Ok(entries) = std::fs::read_dir("/proc") {
@@ -463,15 +546,116 @@ fn group_running(pgid: u32) -> bool {
                 continue;
             }
             if !matches!(state, Some("Z" | "X")) {
-                return true;
+                return Group::Running;
             }
             members += 1;
         }
-        // No member found means this /proc does not show the group (another
-        // PID namespace): trust the signal probe instead.
-        return members == 0;
+        // No member found means this /proc does not show the group.
+        return if members == 0 {
+            Group::Unknown
+        } else {
+            Group::Empty
+        };
     }
-    true
+    #[cfg(target_os = "macos")]
+    return macos_group_state(pgid);
+    #[cfg(not(target_os = "macos"))]
+    Group::Unknown
+}
+
+#[cfg(target_os = "macos")]
+fn macos_group_state(pgid: u32) -> Group {
+    // proc_listpgrppids includes zombies. Grow only if the list filled and
+    // every listed member was a zombie.
+    let mut pids = vec![0; 16];
+    loop {
+        let count = unsafe {
+            libc::proc_listpgrppids(
+                pgid as libc::pid_t,
+                pids.as_mut_ptr().cast(),
+                std::mem::size_of_val(pids.as_slice()) as libc::c_int,
+            )
+        };
+        if count <= 0 {
+            // libproc returns zero both on failure and for an empty list.
+            return Group::Unknown;
+        }
+        let mut changed = false;
+        for pid in &pids[..count as usize] {
+            let mut info = std::mem::MaybeUninit::<libc::proc_bsdshortinfo>::uninit();
+            let size = std::mem::size_of::<libc::proc_bsdshortinfo>() as libc::c_int;
+            let read = unsafe {
+                // Argument 1 allows looking up zombies as well as live PIDs.
+                libc::proc_pidinfo(
+                    *pid,
+                    libc::PROC_PIDT_SHORTBSDINFO,
+                    1,
+                    info.as_mut_ptr().cast(),
+                    size,
+                )
+            };
+            if read != size {
+                changed = true;
+                continue;
+            }
+            let info = unsafe { info.assume_init() };
+            if info.pbsi_pgid != pgid {
+                changed = true;
+            } else if info.pbsi_status != libc::SZOMB {
+                return Group::Running;
+            }
+        }
+        if changed {
+            // A member might have forked before disappearing. Keep ownership
+            // and check again on the next probe.
+            return Group::Running;
+        }
+        if (count as usize) < pids.len() {
+            return Group::Empty;
+        }
+        pids.resize(pids.len() * 2, 0);
+    }
+}
+
+/// When the runner cannot inspect its own PID namespace through procfs,
+/// descendants inherit a lifetime marker without routing their logs through
+/// a pipe. The parent never exposes its read end to a spawned command.
+#[cfg(target_os = "linux")]
+fn lifetime_pipe() -> std::io::Result<Option<(OwnedFd, OwnedFd)>> {
+    let pid = unsafe { libc::getpid() };
+    if std::fs::read_to_string("/proc/self/stat")
+        .is_ok_and(|stat| stat.split_once(' ').and_then(|(id, _)| id.parse().ok()) == Some(pid))
+        && std::fs::read_dir("/proc").is_ok()
+    {
+        return Ok(None);
+    }
+    let mut fds = [-1; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let [read, write] = fds.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+    // Keep out of the range ordinarily used by shell redirections.
+    let fd = unsafe { libc::fcntl(write.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(Some((read, unsafe { OwnedFd::from_raw_fd(fd) })))
+}
+
+#[cfg(target_os = "linux")]
+fn lifetime_closed(fd: &OwnedFd) -> bool {
+    let mut poll = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
+    (unsafe { libc::poll(&mut poll, 1, 0) }) > 0 && poll.revents & libc::POLLHUP != 0
+}
+
+/// Whether group `pgid` may still have a running member.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+fn group_running(pgid: u32) -> bool {
+    group_state(pgid) != Group::Empty
 }
 
 pub async fn stop_background(
@@ -489,7 +673,7 @@ pub async fn stop_background(
             let mut jobs = BACKGROUND.lock().map_err(|e| failure(e.to_string()))?;
             prune_exited(&mut jobs, now, EXITED_JOB_TTL);
             let job = jobs
-                .iter()
+                .iter_mut()
                 .rev()
                 .find(|job| job.session == session && job.pid == input.pid)
                 .ok_or_else(|| {
@@ -498,10 +682,13 @@ pub async fn stop_background(
                         input.pid
                     ))
                 })?;
-            let already_exited = job.exit.is_some();
+            // A worker the shell started can outlive the shell itself: the
+            // job is over only when its whole process group is.
+            let already_exited = !job.alive();
             if !already_exited {
                 // Send SIGTERM to the entire process group while holding the lock
                 // so the reaper cannot race to mark the leader exited first.
+                job.stops += 1;
                 let _ = signal_group(job.pid, libc::SIGTERM);
             }
             (
@@ -531,6 +718,18 @@ pub async fn stop_background(
             });
         }
 
+        // Each concurrent stop keeps its own hold until it finishes signalling.
+        struct EndStop<'a>(&'a str);
+        impl Drop for EndStop<'_> {
+            fn drop(&mut self) {
+                if let Some(job) = lock_background().iter_mut().find(|job| job.id == self.0) {
+                    job.stops -= 1;
+                    // Reaps a shell held only for the stop.
+                    job.alive();
+                }
+            }
+        }
+        let stop = EndStop(&id);
         // Wait briefly for graceful SIGTERM exit, then escalate to SIGKILL on the
         // process group if the leader or any descendant process remains alive.
         let wait_grace = async {
@@ -548,21 +747,20 @@ pub async fn stop_background(
         tokio::select! {
             _ = tokio::time::timeout(Duration::from_millis(250), wait_grace) => {}
             _ = cancel.cancelled() => {
-                kill_group(pid);
+                escalate_job(&id)?;
                 return Err(failure("Background stop cancelled"));
             }
         }
 
-        let group_alive = || group_running(pid);
-        let leader_still_running = {
-            let jobs = BACKGROUND.lock().unwrap();
-            jobs.iter()
-                .find(|job| job.id == id)
-                .is_some_and(|job| job.exit.is_none())
-        };
-        let mut group_exited = true;
-        if leader_still_running || group_alive() {
-            kill_group(pid);
+        // After the shell is reaped, a probe of the group's number can only
+        // misreport, never signal: it reads exited once no member answers.
+        let group_alive = || job_alive(&id) || group_state(pid) != Group::Empty;
+        // Darwin can return EPERM for a group containing only the exited
+        // shell we are holding. Release the hold and check whether the group
+        // disappears before treating a signal error as a stop failure.
+        let escalation = escalate_job(&id);
+        drop(stop);
+        if !matches!(&escalation, Ok(false)) {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
             let wait_kill = async {
                 let notified = done.notified();
@@ -584,8 +782,8 @@ pub async fn stop_background(
             while group_alive() && tokio::time::Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            group_exited = !group_alive();
         }
+        let group_exited = !group_alive();
 
         let exit = {
             let jobs = BACKGROUND.lock().unwrap();
@@ -596,10 +794,12 @@ pub async fn stop_background(
         };
         let output = if group_exited {
             format!("Stopped background job {id} (pid {pid}) and its process group.")
-        } else {
+        } else if escalation? {
             format!(
-                "Stopped background job {id} (pid {pid}); processes in its group were killed but had not exited after 1 second."
+                "Sent SIGKILL to background job {id} (pid {pid}); could not confirm that its process group exited."
             )
+        } else {
+            format!("Could not confirm that background job {id} (pid {pid}) and its process group exited.")
         };
         Ok(ToolOutput {
             title: format!("stopped background pid {pid}"),
@@ -639,7 +839,7 @@ pub fn read_background(
                 .ok_or_else(|| failure("Background job not found in this session"))?;
             (
                 job.id.clone(),
-                job.exit,
+                job.finished_exit(),
                 job.log
                     .as_ref()
                     .map(File::try_clone)
@@ -747,11 +947,47 @@ pub fn read_background(
 #[cfg(unix)]
 use crate::process_group::kill_group;
 
+/// Whether job `id` still has a process. Probed under the registry lock, so
+/// its group's number cannot pass to another process meanwhile.
+#[cfg(unix)]
+fn job_alive(id: &str) -> bool {
+    lock_background()
+        .iter_mut()
+        .find(|job| job.id == id)
+        .is_some_and(BackgroundJob::alive)
+}
+
+/// Sends SIGKILL to a still-owned process group under the registry lock.
+/// Returns whether the signal was sent.
+#[cfg(unix)]
+fn escalate_job(id: &str) -> Result<bool, OperationError> {
+    let mut jobs = lock_background();
+    let Some(job) = jobs.iter_mut().find(|job| job.id == id) else {
+        return Ok(false);
+    };
+    if !job.alive() {
+        return Ok(false);
+    }
+    let result = match signal_group(job.pid, libc::SIGKILL) {
+        Ok(()) => Ok(true),
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(false),
+        Err(error) => Err(failure(format!("Cannot stop background job {id}: {error}"))),
+    };
+    // A worker might have moved into another group and kept the marker.
+    // Once our group has been signalled, that writer must not keep its
+    // exited leader held. Other stops still reserve the leader as needed.
+    #[cfg(target_os = "linux")]
+    if result.is_ok() {
+        job.lifetime = None;
+    }
+    result
+}
+
 #[cfg(unix)]
 fn stop_matching_jobs(keep: impl Fn(&BackgroundJob) -> bool) {
     let mut jobs = lock_background();
-    for job in jobs.iter() {
-        if !keep(job) && job.exit.is_none() {
+    for job in jobs.iter_mut() {
+        if !keep(job) && job.alive() {
             kill_group(job.pid);
         }
     }
@@ -771,9 +1007,11 @@ pub fn running_jobs(session: &str) -> usize {
     {
         BACKGROUND
             .lock()
-            .map(|jobs| {
-                jobs.iter()
-                    .filter(|job| job.session == session && job.exit.is_none())
+            .map(|mut jobs| {
+                jobs.iter_mut()
+                    .filter(|job| job.session == session)
+                    .map(BackgroundJob::alive)
+                    .filter(|alive| *alive)
                     .count()
             })
             .unwrap_or(0)
@@ -794,7 +1032,7 @@ pub fn cancel_background_jobs(session_id: &str) {
     stop_matching_jobs(|job| job.session != session_id);
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub async fn shell_background(
     command: &str,
     directory: &Path,
@@ -832,10 +1070,20 @@ pub async fn shell_background_with_env(
     output_directory: &Path,
     env: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<ToolOutput, OperationError> {
-    shell_background_with_description(command, None, directory, session_id, output_directory, env)
-        .await
+    shell_background_with_description(
+        command,
+        None,
+        directory,
+        session_id,
+        output_directory,
+        env,
+        &CancellationToken::new(),
+    )
+    .await
 }
 
+/// Starts a background job. `cancel` covers its startup: once the job is
+/// registered, it is stopped by session cleanup, not by the call's token.
 pub async fn shell_background_with_description(
     command: &str,
     description: Option<&str>,
@@ -843,6 +1091,7 @@ pub async fn shell_background_with_description(
     session_id: &str,
     output_directory: &Path,
     env: &serde_json::Map<String, serde_json::Value>,
+    cancel: &CancellationToken,
 ) -> Result<ToolOutput, OperationError> {
     #[cfg(not(unix))]
     let _ = (session_id, description);
@@ -878,6 +1127,12 @@ pub async fn shell_background_with_description(
     .await
     .map_err(|e| failure(format!("Shell setup task failed: {e}")))??;
     let mut cleanup = CleanupPath(Some(log.clone()));
+    if cancel.is_cancelled() {
+        return Err(failure("Shell cancelled"));
+    }
+    #[cfg(target_os = "linux")]
+    let lifetime = lifetime_pipe()
+        .map_err(|error| failure(format!("Cannot track background shell lifetime: {error}")))?;
     let mut child = spawn_shell(command, directory, env, |process| {
         process
             .stdin(Stdio::null())
@@ -887,15 +1142,27 @@ pub async fn shell_background_with_description(
         // A new session keeps the job outside every process group the harness kills
         // when a command exits, and outside the terminal's own signals.
         unsafe {
-            process.pre_exec(|| {
+            #[cfg(target_os = "linux")]
+            let writer = lifetime.as_ref().map(|(_, writer)| writer.as_raw_fd());
+            process.pre_exec(move || {
                 if libc::setsid() < 0 {
                     return Err(std::io::Error::last_os_error());
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(fd) = writer {
+                    // Enable inheritance only inside this child. The parent's
+                    // copy remains close-on-exec for concurrent launches.
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
                 }
                 Ok(())
             });
         }
         Ok(())
     })?;
+    #[cfg(target_os = "linux")]
+    let lifetime = lifetime.map(|(reader, _)| reader);
     drop(file);
     let pid = match child.id() {
         Some(pid) => pid,
@@ -927,24 +1194,33 @@ pub async fn shell_background_with_description(
             identity,
             exit: None,
             exited_at: None,
+            held: None,
+            #[cfg(target_os = "linux")]
+            lifetime,
+            stops: 0,
             done: done.clone(),
         });
     }
     cleanup.disarm();
-    // Reap the job so an exited command never becomes a zombie. Wait with
-    // WNOWAIT first so stop_matching_jobs can never signal a reaped PID.
+    // Reap the job so an exited command never stays a zombie. Wait with
+    // WNOWAIT first so stop_matching_jobs can never signal a reaped PID, and
+    // keep the shell unreaped while its group still runs (see `held`).
     #[cfg(unix)]
     let waiter_id = job_id.clone();
     tokio::spawn(async move {
         #[cfg(unix)]
         {
+            // The shell's exit code, read without reaping it. None when the
+            // exit could not be observed that way.
+            let mut observed = None;
             if let Ok(mut exits) =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())
             {
                 loop {
                     enum Poll {
                         Retry,
-                        Exited,
+                        Exited(Option<i32>),
+                        Unknown,
                         Pending,
                     }
                     let state = {
@@ -963,17 +1239,24 @@ pub async fn shell_background_with_description(
                             {
                                 Poll::Retry
                             } else {
-                                Poll::Exited
+                                Poll::Unknown
                             }
                         } else if unsafe { info.si_pid() } == pid as i32 {
-                            Poll::Exited
+                            Poll::Exited(
+                                (info.si_code == libc::CLD_EXITED)
+                                    .then(|| unsafe { info.si_status() }),
+                            )
                         } else {
                             Poll::Pending
                         }
                     };
                     match state {
                         Poll::Retry => continue,
-                        Poll::Exited => break,
+                        Poll::Exited(code) => {
+                            observed = Some(code);
+                            break;
+                        }
+                        Poll::Unknown => break,
                         Poll::Pending => {
                             if exits.recv().await.is_none() {
                                 break;
@@ -982,33 +1265,59 @@ pub async fn shell_background_with_description(
                     }
                 }
             }
-            let reaped = {
+            let mut held = false;
+            if let Some(code) = observed {
+                // The shell is a zombie: its group's number is still ours.
                 let mut jobs = lock_background();
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        if let Some(job) = jobs.iter_mut().find(|job| job.id == waiter_id) {
-                            job.log = None;
-                            job.exit = Some(status.code());
-                            job.exited_at = Some(std::time::Instant::now());
-                        }
-                        true
-                    }
-                    _ => false,
+                if let Some(job) = jobs.iter_mut().find(|job| job.id == waiter_id) {
+                    job.log = None;
+                    job.exit = Some(code);
+                    job.exited_at = Some(std::time::Instant::now());
+                    job.held = Some(child);
+                    held = job.alive();
+                } else {
+                    let _ = child.try_wait();
                 }
-            };
-            if !reaped {
+            } else {
+                // Without an unreaped view of the exit, the group's number is
+                // given up with the shell: its job is never signalled again.
                 let code = child.wait().await.ok().and_then(|status| status.code());
                 if let Some(job) = lock_background().iter_mut().find(|job| job.id == waiter_id) {
                     job.log = None;
                     job.exit = Some(code);
                     job.exited_at = Some(std::time::Instant::now());
+                    #[cfg(target_os = "linux")]
+                    {
+                        job.lifetime = None;
+                    }
                 }
             }
             done.notify_waiters();
+            // Nothing reports when the rest of a held shell's group exits, so
+            // look again with growing pauses and reap the shell once it has:
+            // a zombie would still answer `kill -0` for the job's PID.
+            let mut pause = Duration::from_millis(20);
+            while held {
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(Duration::from_secs(1));
+                let mut jobs = lock_background();
+                held = jobs
+                    .iter_mut()
+                    .find(|job| job.id == waiter_id)
+                    .is_some_and(|job| job.held.is_some() && job.alive());
+            }
         }
         #[cfg(not(unix))]
         let _ = child.wait().await;
     });
+    // Cleanup (a sandbox change, an abort) cancels the token before it sweeps
+    // registered jobs. A job registered after that sweep sees the token and
+    // ends itself, so none starts under permissions that no longer apply.
+    #[cfg(unix)]
+    if cancel.is_cancelled() {
+        stop_matching_jobs(|job| job.id != job_id);
+        return Err(failure("Shell cancelled"));
+    }
     let polling = if cfg!(unix) {
         "Use background_read with job_id and offset for progress, background_list to inspect jobs, or background_stop with pid to stop it; "
     } else {
@@ -1030,9 +1339,11 @@ pub async fn shell_background_with_description(
 pub fn tracked_background(pid: u32) -> bool {
     #[cfg(unix)]
     {
+        // A held shell is tracked too: it keeps its group's number reserved
+        // for the job, so no generic reaper may free it.
         lock_background()
             .iter()
-            .any(|job| job.pid == pid && job.exit.is_none())
+            .any(|job| job.pid == pid && (job.exit.is_none() || job.held.is_some()))
     }
     #[cfg(not(unix))]
     {
@@ -1416,11 +1727,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn background_poll_survives_grandchild_writes_after_shell_exit() {
         let root = tempfile::tempdir().unwrap();
         let launch = shell_background_with_env(
-            "(sleep 0.15; printf late) & printf early; exit 0",
+            "printf early; (printf '\\360\\237'; : > ready; while [ -d \"$PWD\" ] && [ ! -e release ]; do sleep 0.02; done; printf '\\231\\202late') & exit 0",
             root.path(),
             "grandchild_owner",
             root.path(),
@@ -1434,16 +1745,37 @@ mod tests {
             offset,
             limit: None,
         };
-        let mut offset = 0;
-        let mut combined = String::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !root.path().join("ready").exists()
+                || !lock_background()
+                    .iter()
+                    .any(|job| job.id == id && job.held.is_some())
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the shell exited and its worker wrote a partial character");
+        let page = read_background("grandchild_owner", &input(0)).unwrap();
+        assert_eq!(page.metadata["status"], "running");
+        let mut offset = page.metadata["nextOffset"].as_u64().unwrap();
+        assert_eq!(offset, 5);
+        let mut combined = page
+            .output
+            .split("\n[background job ")
+            .next()
+            .unwrap()
+            .to_owned();
+        std::fs::write(root.path().join("release"), b"").unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let page = read_background("grandchild_owner", &input(offset)).unwrap();
                 let content = page.output.split("\n[background job ").next().unwrap();
                 combined.push_str(content);
                 offset = page.metadata["nextOffset"].as_u64().unwrap();
-                if page.metadata["status"] == "exited" && combined == "earlylate" {
+                if page.metadata["status"] == "exited" {
                     assert_eq!(page.metadata["exit"], 0);
+                    assert_eq!(combined, "early🙂late");
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(15)).await;
@@ -1452,6 +1784,72 @@ mod tests {
         .await
         .unwrap();
         cancel_background_jobs("grandchild_owner");
+    }
+
+    #[tokio::test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn cleanup_stops_workers_that_outlive_their_shell() {
+        let root = tempfile::tempdir().unwrap();
+        let launch = shell_background(
+            "sleep 30 & exit 0",
+            root.path(),
+            "orphan_owner",
+            root.path(),
+        )
+        .await
+        .unwrap();
+        let pid = launch.metadata["pid"].as_u64().unwrap() as u32;
+        let id = launch.metadata["jobID"].as_str().unwrap().to_owned();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !lock_background()
+                .iter()
+                .any(|job| job.id == id && job.held.is_some())
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(group_running(pid), "the worker outlives its shell");
+        // The shell stays unreaped while its worker runs, so the group's
+        // number cannot pass to an unrelated process before cleanup.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let unreaped = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        } == 0
+            && unsafe { info.si_pid() } == pid as i32;
+        assert!(unreaped, "the exited shell is held");
+        // A runner's generic reaper must leave it alone too.
+        assert!(tracked_background(pid), "a held shell stays tracked");
+        assert_eq!(running_jobs("orphan_owner"), 1);
+        assert_eq!(
+            list_background("orphan_owner").unwrap().metadata["jobs"][0]["status"],
+            "running"
+        );
+        {
+            let mut jobs = lock_background();
+            let now = std::time::Instant::now();
+            let job = jobs.iter_mut().find(|job| job.id == id).unwrap();
+            job.exited_at = Some(now - EXITED_JOB_TTL);
+            prune_exited(&mut jobs, now, EXITED_JOB_TTL);
+            assert!(
+                jobs.iter().any(|job| job.id == id),
+                "a live worker stays tracked past the shell's retention period"
+            );
+        }
+        cancel_background_jobs("orphan_owner");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while group_running(pid) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cleanup must stop the surviving worker");
     }
 
     #[test]
@@ -1477,6 +1875,10 @@ mod tests {
                 identity,
                 exit: None,
                 exited_at: None,
+                held: None,
+                #[cfg(target_os = "linux")]
+                lifetime: None,
+                stops: 0,
                 done: std::sync::Arc::new(tokio::sync::Notify::new()),
             },
             BackgroundJob {
@@ -1492,6 +1894,10 @@ mod tests {
                 identity,
                 exit: Some(Some(0)),
                 exited_at: Some(now),
+                held: None,
+                #[cfg(target_os = "linux")]
+                lifetime: None,
+                stops: 0,
                 done: std::sync::Arc::new(tokio::sync::Notify::new()),
             },
             BackgroundJob {
@@ -1507,12 +1913,38 @@ mod tests {
                 identity,
                 exit: Some(Some(0)),
                 exited_at: Some(now - Duration::from_secs(120)),
+                held: None,
+                #[cfg(target_os = "linux")]
+                lifetime: None,
+                stops: 0,
                 done: std::sync::Arc::new(tokio::sync::Notify::new()),
             },
         ];
         prune_exited(&mut jobs, now, ttl);
         let kept: Vec<_> = jobs.iter().map(|job| job.id.as_str()).collect();
         assert_eq!(kept, vec!["running", "recent"]);
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_cancelled_launch_leaves_no_job_running() {
+        let root = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let launched = shell_background_with_description(
+            "touch started-anyway",
+            None,
+            root.path(),
+            "cancelled_launch",
+            root.path(),
+            &serde_json::Map::new(),
+            &cancel,
+        )
+        .await;
+        assert!(launched.is_err());
+        assert_eq!(running_jobs("cancelled_launch"), 0);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!root.path().join("started-anyway").exists());
     }
 
     #[cfg(target_os = "linux")]
@@ -1587,6 +2019,7 @@ mod tests {
             "bg_mgmt_owner",
             root.path(),
             &serde_json::Map::new(),
+            &CancellationToken::new(),
         )
         .await
         .unwrap();

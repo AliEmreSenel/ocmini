@@ -7,6 +7,7 @@ pub use backend::{
     AdmissionReservation, HistoryBackend, HookDeliveryBudget, HookDeliveryRecord, InterruptedTurn,
     OutboxIntent, RecoveredTurn, SessionScope,
 };
+pub(crate) use shared::new_fork;
 pub use shared::PreparedFork;
 use std::path::Path;
 
@@ -33,8 +34,10 @@ impl Store {
     pub fn list_sessions_readonly(
         path: &Path,
         directory: Option<&str>,
+        roots: bool,
+        limit: Option<usize>,
     ) -> Result<Vec<Session>, OperationError> {
-        SelectedBackend::list_sessions_readonly(path, directory)
+        SelectedBackend::list_sessions_readonly(path, directory, roots, limit)
     }
 }
 impl<B: HistoryBackend> Store<B> {

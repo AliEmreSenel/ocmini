@@ -39,29 +39,25 @@ pub fn router() -> Router<AppState> {
         .route("/web/api/session/{sid}/status", get(session_status))
 }
 
-/// Whether a session is running, and whether this process runs it. Live
-/// events only cover this process; a page watching work owned by another
-/// ocmini process (for example T3's server) reads history instead.
+/// Live events only cover this process. A page watching another process can
+/// compare the latest saved message with the history it already loaded.
 async fn session_status(
     State(st): State<AppState>,
     UrlPath(sid): UrlPath<String>,
 ) -> Result<Json<Value>> {
     blocking(move || {
-        if st.app.store.get_session(&sid)?.is_none() {
-            return Err(WebError::new(
-                StatusCode::NOT_FOUND,
-                "NotFoundError",
-                "Session not found",
-            ));
-        }
-        let busy = st.app.store.is_busy(&sid)?;
+        let (busy, latest) = st.app.store.v2_history_status(&sid)?.ok_or_else(|| {
+            WebError::new(StatusCode::NOT_FOUND, "NotFoundError", "Session not found")
+        })?;
         let local = st
             .app
             .statuses
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains_key(&sid);
-        Ok(Json(json!({"busy": busy, "local": local})))
+        Ok(Json(
+            json!({"busy": busy, "local": local, "latestMessageID": latest}),
+        ))
     })
     .await
 }
@@ -91,20 +87,95 @@ fn directory(raw: &str) -> Result<String> {
     )?)
 }
 
-/// The file a scope's settings are written to: an existing `opencode.json`,
-/// else an existing `opencode.jsonc`, else a new `opencode.json`.
-fn config_file(scope: &str, directory: &str) -> Result<PathBuf> {
-    let folder = match scope {
-        "global" => PathBuf::from(ocmini_core::config::config_home()).join("opencode"),
-        "project" => PathBuf::from(directory),
-        _ => return Err(WebError::invalid("scope must be global or project")),
-    };
-    let json = folder.join("opencode.json");
+struct ScopeFile {
+    path: PathBuf,
+    /// Settings merged after this file that take precedence over its values.
+    over: Option<(PathBuf, Value)>,
+}
+
+struct ScopeFiles {
+    primary: ScopeFile,
+    earlier: Option<ScopeFile>,
+}
+
+fn scope_folder(scope: &str, directory: &str) -> Result<PathBuf> {
+    match scope {
+        "global" => Ok(PathBuf::from(ocmini_core::config::config_home()).join("opencode")),
+        "project" => Ok(PathBuf::from(directory)),
+        _ => Err(WebError::invalid("scope must be global or project")),
+    }
+}
+
+/// A plain JSONC file takes precedence, but fields it leaves unset can still
+/// be edited in an existing JSON file. A commented overlay is read-only.
+fn scope_files(folder: &Path) -> ScopeFiles {
     let jsonc = folder.join("opencode.jsonc");
-    Ok(if !json.exists() && jsonc.exists() {
-        jsonc
-    } else {
-        json
+    let plain = ScopeFile {
+        path: folder.join("opencode.json"),
+        over: None,
+    };
+    let mut files = ScopeFiles {
+        primary: ScopeFile {
+            path: jsonc.clone(),
+            over: None,
+        },
+        earlier: None,
+    };
+    match std::fs::read_to_string(&jsonc) {
+        Ok(text) => {
+            if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                if value.is_object() && plain.path.exists() {
+                    files.earlier = Some(ScopeFile {
+                        over: Some((jsonc, value)),
+                        ..plain
+                    });
+                }
+            } else if let Ok(value) = ocmini_core::config::parse_jsonc(&text) {
+                if value.is_object() {
+                    files.primary = ScopeFile {
+                        over: Some((jsonc, value)),
+                        ..plain
+                    };
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => files.primary = plain,
+        // An unreadable file is reported in place.
+        Err(_) => {}
+    }
+    files
+}
+
+/// Whether `over`, merged after the edited file, decides form field `key`,
+/// so an edit to the edited file would not take effect.
+fn decides(over: &Value, key: &str) -> bool {
+    // A preset merges into a `sandbox` object set after it, since the edit
+    // then keeps the object form (see `patch_config`); a short-form preset
+    // there replaces it.
+    if key == "sandbox" {
+        return match over.get("sandbox") {
+            None => false,
+            Some(Value::Object(sandbox)) => sandbox.contains_key("preset"),
+            Some(_) => true,
+        };
+    }
+    let mut value = over;
+    for part in key.split('.') {
+        match value.get(part) {
+            None => return false,
+            Some(next) if !next.is_object() => return true,
+            Some(next) => value = next,
+        }
+    }
+    true
+}
+
+fn decided(file: &ScopeFile) -> Vec<&'static str> {
+    file.over.as_ref().map_or_else(Vec::new, |(_, over)| {
+        FIELDS
+            .into_iter()
+            .filter(|key| decides(over, key))
+            .collect()
     })
 }
 
@@ -141,9 +212,39 @@ fn set_path(root: &mut Map<String, Value>, key: &str, value: Value) {
     }
 }
 
-/// A scope's own settings. JSONC with comments is reported as not editable
-/// here: rewriting it would drop the comments.
-fn scope_state(path: &Path) -> Value {
+fn scope_file_state(file: &ScopeFile) -> Value {
+    let mut state = file_state(&file.path);
+    if let Some((path, over)) = &file.over {
+        let keys = decided(file);
+        if let Some(values) = state["values"].as_object_mut() {
+            for key in &keys {
+                match get_path(over, key) {
+                    Some(value) => values.insert((*key).to_owned(), value.clone()),
+                    None => values.remove(*key),
+                };
+            }
+        }
+        state["locked"] = json!(keys);
+        state["lockedBy"] = json!(path);
+    }
+    state
+}
+
+fn scope_state(files: &ScopeFiles) -> Value {
+    let mut state = scope_file_state(&files.primary);
+    if let Some(earlier) = &files.earlier {
+        let earlier_state = scope_file_state(earlier);
+        let overridden = decided(earlier);
+        state["inherited"] = json!(FIELDS
+            .into_iter()
+            .filter(|key| !overridden.contains(key) && earlier_state["values"].get(*key).is_some())
+            .collect::<Vec<_>>());
+        state["earlier"] = earlier_state;
+    }
+    state
+}
+
+fn file_state(path: &Path) -> Value {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -168,7 +269,10 @@ fn scope_state(path: &Path) -> Value {
 fn snapshot(st: &AppState, directory: &str) -> Result<Value> {
     let mut files = Map::new();
     for scope in ["global", "project"] {
-        files.insert(scope.into(), scope_state(&config_file(scope, directory)?));
+        files.insert(
+            scope.into(),
+            scope_state(&scope_files(&scope_folder(scope, directory)?)),
+        );
     }
     let config = Config::load_fresh(directory);
     let (effective, error) = match &config {
@@ -209,6 +313,7 @@ async fn read_config(
 struct ConfigPatch {
     scope: String,
     directory: String,
+    file: Option<String>,
     set: Map<String, Value>,
 }
 
@@ -222,9 +327,52 @@ async fn patch_config(
     if let Some(key) = body.set.keys().find(|key| !FIELDS.contains(&key.as_str())) {
         return Err(WebError::invalid(format!("{key} is not editable here")));
     }
-    let path = changes::target(&config_file(&body.scope, &directory)?)?;
-    let guards = locked(std::slice::from_ref(&path)).await?;
+    let folder = scope_folder(&body.scope, &directory)?;
+    let paths = [
+        changes::target(&folder.join("opencode.json"))?,
+        changes::target(&folder.join("opencode.jsonc"))?,
+    ];
+    let guards = locked(&paths).await?;
     let result = blocking(move || {
+        let files = scope_files(&folder);
+        let file = std::iter::once(files.primary)
+            .chain(files.earlier)
+            .find(|file| {
+                body.file
+                    .as_deref()
+                    .is_none_or(|name| file.path.file_name() == Some(std::ffi::OsStr::new(name)))
+            })
+            .ok_or_else(|| {
+                WebError::new(
+                    StatusCode::CONFLICT,
+                    "ConfigNotEditableError",
+                    "The configuration files changed. Open Settings again.",
+                )
+            })?;
+        if let Some(key) = decided(&file)
+            .into_iter()
+            .find(|key| body.set.contains_key(*key))
+        {
+            let (over, _) = file
+                .over
+                .as_ref()
+                .expect("locked fields come from a JSONC file");
+            return Err(WebError::new(
+                StatusCode::CONFLICT,
+                "ConfigNotEditableError",
+                format!("{key} is set in {}; edit it there", over.display()),
+            ));
+        }
+        // A short-form preset here would be replaced by a `sandbox` object the
+        // later file merges after it; the object form merges with it.
+        // This file's sandbox setting must then stay an object, whatever else a
+        // save changes; a short form it already had is left as it is.
+        let merges = file
+            .over
+            .as_ref()
+            .is_some_and(|(_, over)| over.get("sandbox").is_some_and(Value::is_object));
+        let edits_sandbox = body.set.keys().any(|key| key.starts_with("sandbox"));
+        let path = changes::target(&file.path)?;
         let previous = match std::fs::read_to_string(&path) {
             Ok(text) => Some(text),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -270,13 +418,22 @@ async fn patch_config(
                 }
             }
             set_path(object, &key, field);
-            // Keep the short form once only a preset remains.
-            if let Some(sandbox) = object.get("sandbox").and_then(Value::as_object) {
-                if sandbox.len() == 1 && sandbox.get("preset").is_some_and(Value::is_string) {
-                    let preset = sandbox["preset"].clone();
-                    object.insert("sandbox".into(), preset);
-                }
+        }
+        match object.get("sandbox") {
+            Some(Value::String(preset)) if merges && edits_sandbox => {
+                let preset = preset.clone();
+                object.insert("sandbox".into(), json!({"preset": preset}));
             }
+            // Keep the short form once only a preset remains.
+            Some(Value::Object(sandbox))
+                if !merges
+                    && sandbox.len() == 1
+                    && sandbox.get("preset").is_some_and(Value::is_string) =>
+            {
+                let preset = sandbox["preset"].clone();
+                object.insert("sandbox".into(), preset);
+            }
+            _ => {}
         }
         let text = serde_json::to_string_pretty(&value).expect("JSON") + "\n";
         let checked = Config::load_with_override(&directory, &path, &text).and_then(|config| {
@@ -383,13 +540,73 @@ mod tests {
     fn jsonc_files_are_reported_but_not_rewritten() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("opencode.jsonc");
-        std::fs::write(&path, "{\n  // keep me\n  \"model\": \"a/b\"\n}\n").unwrap();
-        let state = scope_state(&path);
-        assert_eq!(state["editable"], false);
         let plain = root.path().join("opencode.json");
-        std::fs::write(&plain, r#"{"model":"a/b","sandbox":"off","other":1}"#).unwrap();
-        let state = scope_state(&plain);
+        // A plain-JSON opencode.jsonc takes effect over opencode.json, so it
+        // is the file edited.
+        std::fs::write(&path, r#"{"model":"a/b"}"#).unwrap();
+        std::fs::write(&plain, r#"{"model":"c/d","sandbox":"off","other":1}"#).unwrap();
+        let files = scope_files(root.path());
+        assert_eq!(files.primary.path, path);
+        let earlier = files.earlier.as_ref().unwrap();
+        assert_eq!(earlier.path, plain);
+        assert_eq!(decided(earlier), ["model"]);
+        let state = scope_state(&files);
+        assert_eq!(state["inherited"], json!(["sandbox"]));
+        assert_eq!(state["earlier"]["values"]["sandbox"], "off");
+        // A commented one is never rewritten: edits go to opencode.json,
+        // except the fields the commented file decides.
+        std::fs::write(
+            &path,
+            "{\n  // keep me\n  \"model\": \"a/b\",\n  \"compaction\": {\"auto\": false}\n}\n",
+        )
+        .unwrap();
+        let files = scope_files(root.path());
+        assert_eq!(files.primary.path, plain);
+        assert_eq!(decided(&files.primary), ["model", "compaction.auto"]);
+        let state = scope_state(&files);
         assert_eq!(state["editable"], true);
-        assert_eq!(state["values"], json!({"model":"a/b","sandbox":"off"}));
+        assert_eq!(state["locked"], json!(["model", "compaction.auto"]));
+        assert_eq!(
+            state["values"],
+            json!({"model":"a/b","sandbox":"off","compaction.auto":false})
+        );
+        // A commented file alone is reported, not rewritten.
+        std::fs::remove_file(&plain).unwrap();
+        assert_eq!(file_state(&path)["editable"], false);
+        std::fs::remove_file(&path).unwrap();
+        let files = scope_files(root.path());
+        assert_eq!(files.primary.path, plain);
+        assert!(files.primary.over.is_none());
+    }
+
+    #[test]
+    fn a_later_file_decides_a_field_it_sets_or_replaces() {
+        assert!(decides(&json!({"model":"a/b"}), "model"));
+        assert!(!decides(&json!({"model":"a/b"}), "small_model"));
+        assert!(decides(
+            &json!({"compaction":{"auto":false}}),
+            "compaction.auto"
+        ));
+        assert!(!decides(
+            &json!({"compaction":{"auto":false}}),
+            "compaction.prune"
+        ));
+        // A string preset replaces the object holding the restart warning.
+        // A sandbox object decides the preset only when it sets one: an
+        // edited preset is then saved in the object form, which merges.
+        assert!(decides(
+            &json!({"sandbox":"off"}),
+            "sandbox.restart_warning"
+        ));
+        assert!(decides(&json!({"sandbox":"off"}), "sandbox"));
+        assert!(decides(&json!({"sandbox":{"preset":"off"}}), "sandbox"));
+        assert!(!decides(
+            &json!({"sandbox":{"restart_warning":false}}),
+            "sandbox"
+        ));
+        assert!(!decides(
+            &json!({"sandbox":{"preset":"off"}}),
+            "sandbox.restart_warning"
+        ));
     }
 }

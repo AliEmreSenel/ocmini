@@ -38,14 +38,22 @@ impl CompactionPolicy {
         let provider = cfg.provider(&model.provider_id);
         let configured = provider.and_then(|provider| provider.models.get(&model.model_id));
         let limit = configured.and_then(|model| model.limit.as_ref());
+        let context = limit.and_then(|limit| limit["context"].as_u64());
+        // Without a declared output limit, reserve at most a quarter of a
+        // known window: a fixed 32k reserve leaves nothing of a small window
+        // and would compact after every step.
         let output = limit
             .and_then(|limit| limit["output"].as_u64())
             .filter(|output| *output > 0)
-            .unwrap_or(32_000)
+            .unwrap_or_else(|| {
+                context
+                    .filter(|context| *context > 0)
+                    .map_or(32_000, |context| (context / 4).max(1))
+            })
             .min(32_000);
         Self {
             settings: cfg.compaction.clone(),
-            context: limit.and_then(|limit| limit["context"].as_u64()),
+            context,
             input: limit.and_then(|limit| limit["input"].as_u64()),
             output,
         }
@@ -53,6 +61,11 @@ impl CompactionPolicy {
 
     pub(super) fn usable(&self) -> Option<u64> {
         self.settings.usable(self.context, self.input, self.output)
+    }
+
+    pub(super) fn headroom(&self) -> Option<u64> {
+        self.settings
+            .headroom(self.context, self.input, self.output)
     }
 }
 
@@ -73,7 +86,7 @@ pub(super) fn compaction_messages(
         .skip(first)
         .rfind(|(_, message)| is_user_turn(message))
         .map(|(index, _)| index);
-    let budget = policy.settings.recent_bytes(policy.usable());
+    let budget = policy.settings.recent_bytes(policy.headroom());
     let retain = budget > 0 && policy.settings.tail_turns != Some(0);
     let user = user.filter(|_| retain);
     let recent_first = policy
@@ -120,7 +133,7 @@ pub(super) fn compaction_messages(
     // and whole assistant/tool groups when older context needs to be shortened.
     let budget = usize::try_from(
         policy
-            .usable()
+            .headroom()
             .unwrap_or(64_000)
             .saturating_mul(2)
             .max(8_000),
@@ -419,4 +432,68 @@ pub(super) async fn summarize_history(
         fail_message(app, &mut info, error, cancel.is_cancelled())?;
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_windows_without_an_output_limit_keep_usable_headroom() {
+        let policy = |limit: Value| {
+            let cfg: Config = serde_json::from_value(
+                json!({"provider":{"local":{"models":{"small":{"limit":limit}}}}}),
+            )
+            .unwrap();
+            CompactionPolicy::for_model(
+                &cfg,
+                &ModelRef {
+                    provider_id: "local".into(),
+                    model_id: "small".into(),
+                },
+            )
+            .usable()
+        };
+        assert_eq!(policy(json!({"context":8192})), Some(6144));
+        assert_eq!(policy(json!({"context":200_000})), Some(168_000));
+        assert_eq!(policy(json!({"context":8192,"output":8192})), None);
+    }
+
+    #[test]
+    fn a_full_small_window_still_sends_a_small_summary_request() {
+        let policy = |limit: Value| {
+            let cfg: Config = serde_json::from_value(
+                json!({"provider":{"local":{"models":{"small":{"limit":limit}}}}}),
+            )
+            .unwrap();
+            CompactionPolicy::for_model(
+                &cfg,
+                &ModelRef {
+                    provider_id: "local".into(),
+                    model_id: "small".into(),
+                },
+            )
+        };
+        let history: Vec<Value> = (0..200)
+            .map(|i| {
+                let role = if i % 2 == 0 { "user" } else { "assistant" };
+                json!({"role":role,"content":"x".repeat(1_000)})
+            })
+            .collect();
+        let size = |messages: &[Value]| messages.iter().map(json_byte_len).sum::<usize>();
+        // No headroom left in a known 8k window: recovery must not size its
+        // request as if the window were unknown, or it overflows again.
+        let (older, recent) = compaction_messages(
+            history.clone(),
+            false,
+            &policy(json!({"context":8192,"output":8192})),
+        );
+        assert!(size(&older) <= 8_000 + 1_100, "{}", size(&older));
+        assert!(size(&recent) <= 8_000 + 1_100, "{}", size(&recent));
+        let (older, _) = compaction_messages(history, false, &CompactionPolicy::default());
+        assert!(
+            size(&older) > 40_000,
+            "an unknown window keeps the larger budget"
+        );
+    }
 }

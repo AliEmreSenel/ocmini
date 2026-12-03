@@ -557,11 +557,24 @@ mod tests {
         assert_eq!(parts[0]["file_url"], "https://example.test/spec.pdf");
         assert!(parts[0].get("file_data").is_none());
         assert!(crate::provider::content::blocks(
-            &json!([{"type":"input_audio","input_audio":{"data":"AA==","format":"wav"}}]),
+            &json!([{"type":"input_video","video":"AA=="}]),
             crate::provider::Protocol::Responses,
             false
         )
         .is_err());
+        // Saved tool audio is described rather than blocking every later turn.
+        for protocol in [
+            crate::provider::Protocol::Responses,
+            crate::provider::Protocol::Anthropic,
+        ] {
+            let parts = crate::provider::content::blocks(
+                &json!([{"type":"input_audio","input_audio":{"data":"AA==","format":"wav"}}]),
+                protocol,
+                false,
+            )
+            .unwrap();
+            assert!(parts[0]["text"].as_str().unwrap().contains("audio/wav"));
+        }
     }
     #[test]
     fn preserves_encrypted_reasoning_and_terminal_tool_calls() {

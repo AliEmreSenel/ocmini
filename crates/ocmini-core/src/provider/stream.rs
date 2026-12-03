@@ -41,7 +41,10 @@ pub(super) async fn request<D: Decoder>(
                 if frame.data.trim() == "[DONE]" { state.end(); break; }
                 let mut value: Value = serde_json::from_str(&frame.data)
                     .map_err(|error| format!("invalid provider SSE JSON: {error}"))?;
-                if value.get("type").is_none() { value["type"] = json!(frame.event); }
+                let Some(fields) = value.as_object_mut() else {
+                    Err("invalid provider SSE frame: expected a JSON object".to_owned())?
+                };
+                fields.entry("type").or_insert_with(|| json!(frame.event));
                 for event in state.consume(&value)? { yield event; }
                 if state.terminal() { break; }
             }
@@ -139,6 +142,23 @@ mod tests {
                     .collect();
                 assert_eq!(usage.len(), 1);
                 assert_eq!((usage[0].input, usage[0].output), (2, 1));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn non_object_sse_frames_fail_the_stream_instead_of_panicking() {
+        for frame in ["1", "[\"x\"]", "\"text\"", "true"] {
+            for protocol in [Protocol::Chat, Protocol::Anthropic, Protocol::Responses] {
+                let events =
+                    decode(protocol, format!("data: {frame}\n\n"), "text/event-stream").await;
+                assert!(
+                    events.iter().any(|event| matches!(
+                        event,
+                        ProviderEvent::Error(message) if message.contains("expected a JSON object")
+                    )),
+                    "{protocol:?} {frame}"
+                );
             }
         }
     }

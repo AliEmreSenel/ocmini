@@ -248,6 +248,9 @@ impl OperationError {
     pub fn busy(message: impl Into<String>) -> Self {
         Self::new(FailureKind::Busy, message)
     }
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::new(FailureKind::Conflict, message)
+    }
     pub fn new(kind: FailureKind, message: impl Into<String>) -> Self {
         Self {
             kind,

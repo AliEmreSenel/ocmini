@@ -123,3 +123,5 @@ jobs:
         run: command -v rg >/dev/null || brew install ripgrep
       - name: Check the sandbox-free workspace
         run: cargo +stable test --workspace --exclude ocmini-sandbox --no-default-features --all-targets --locked
+      - name: Check the default feature set that release packaging builds
+        run: cargo +stable check --locked

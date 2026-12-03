@@ -244,8 +244,19 @@ pub(super) fn project_messages(
                             attachments.push(json!({"type":"image_url","image_url":{"url":format!("data:{mime};base64,{data}")}}));
                         }
                         Some("audio") => {
-                            let format=match block["mimeType"].as_str().unwrap_or_default() { "audio/wav"|"audio/x-wav"=>"wav","audio/mpeg"|"audio/mp3"=>"mp3",mime=>return Err(format!("MCP audio format '{mime}' cannot be sent to the configured chat adapters")) };
-                            attachments.push(json!({"type":"input_audio","input_audio":{"data":block["data"],"format":format}}));
+                            // A successful tool result must never make the
+                            // history unbuildable: audio the adapters cannot
+                            // carry stays saved and is described instead.
+                            let mime = block["mimeType"].as_str().unwrap_or_default();
+                            let format = match mime {
+                                "audio/wav" | "audio/x-wav" => Some("wav"),
+                                "audio/mpeg" | "audio/mp3" => Some("mp3"),
+                                _ => None,
+                            };
+                            attachments.push(match format {
+                                Some(format) => json!({"type":"input_audio","input_audio":{"data":block["data"],"format":format}}),
+                                None => crate::provider::content::audio_placeholder(mime),
+                            });
                         }
                         Some("resource") => {
                             let resource = &block["resource"];

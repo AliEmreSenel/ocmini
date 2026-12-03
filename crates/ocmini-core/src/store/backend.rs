@@ -133,7 +133,18 @@ shared {
         })?.ok_or_else(|| OperationError::not_found("Session not found")).map(|_| ())
     }
     fn try_fork(&self, source: &Session, up_to: Option<&str>) -> Result<Session, OperationError> {
-        self.fork_history(source, up_to, |history| shared::prepare_fork(source, history))
+        self.try_fork_with(source, up_to, shared::new_fork(source), false, |_, _| Ok(None))
+    }
+    // Copies settled history and commits the fork's own fields and v2 state
+    // in the same transaction, so a failed fork leaves nothing behind.
+    // `v2_state` sees the source history that is being copied.
+    fn try_fork_with(&self, source: &Session, up_to: Option<&str>, session: Session, inherit_v2: bool, v2_state: impl FnOnce(Option<Value>, &[MessageWithParts]) -> Result<Option<Value>, OperationError>) -> Result<Session, OperationError> {
+        self.fork_history(source, up_to, inherit_v2, |history, source_state| {
+            let state = v2_state(source_state, &history)?;
+            let mut prepared = shared::prepare_fork(session, history, !inherit_v2);
+            prepared.v2_state = state;
+            Ok(prepared)
+        })
     }
     fn recover_interrupted(&self, plans: &[RecoveredTurn]) -> Result<(Vec<std::sync::Arc<crate::types::BusEvent>>, Vec<String>), OperationError> {
         self.apply_recovery(plans, shared::interrupted_message, shared::interrupted_part)
@@ -153,6 +164,13 @@ shared {
             Err(error) => json!({"error":error.message}),
         };
         self.commit_hook_result(mid, sid, &result, reason, started, events)
+    }
+    fn v2_relocate(&self, sid: &str, directory: &str, project_id: &str) -> Result<(), OperationError> {
+        let (_, record) = shared::transition_message(
+            sid,
+            json!({"type":"location-switched","location":{"directory":directory},"projectID":project_id}),
+        );
+        self.v2_move(sid, directory, &record)
     }
     fn v2_transition(&self, sid: &str, patch: &Value, value: Value) -> Result<Value, OperationError> {
         let (value, message) = shared::transition_message(sid, value);
@@ -214,7 +232,7 @@ storage {
     fn commit_hook_result(&self, mid: &str, sid: &str, result: &Value, reason: &str, started: bool, events: &[std::sync::Arc<crate::types::BusEvent>]) -> Result<(), OperationError>;
     fn commit_transition(&self, sid: &str, patch: &Value, message: &MessageWithParts) -> Result<(), OperationError>;
 
-    fn fork_history(&self, source: &Session, up_to: Option<&str>, prepare: impl FnOnce(Vec<MessageWithParts>) -> PreparedFork) -> Result<Session, OperationError>;
+    fn fork_history(&self, source: &Session, up_to: Option<&str>, inherit_v2: bool, prepare: impl FnOnce(Vec<MessageWithParts>, Option<Value>) -> Result<PreparedFork, OperationError>) -> Result<Session, OperationError>;
     fn apply_recovery(&self, plans: &[RecoveredTurn], message: impl FnMut(&str, i64) -> Result<MessageInfo, OperationError>, part: impl FnMut(&str, i64) -> Result<Value, OperationError>) -> Result<(Vec<std::sync::Arc<crate::types::BusEvent>>, Vec<String>), OperationError>;
     fn mark_compacted(&self, sid: &str, parts: &[Value]) -> Result<(), OperationError>;
     fn claim(&self, sid: &str) -> Result<(), OperationError>;
@@ -293,6 +311,11 @@ storage {
     fn pending_sessions(&self) -> Result<Vec<String>, OperationError>;
     fn has_waiting(&self, sid: &str) -> Result<bool, OperationError>;
     fn is_pending_message(&self, id: &str) -> Result<bool, OperationError>;
+    fn is_undelivered(&self, id: &str) -> Result<bool, OperationError>;
+    fn fence(&self, ids: &[String]) -> Result<(), OperationError>;
+    fn renew_fence(&self, ids: &[String]) -> Result<(), OperationError>;
+    fn unfence(&self, ids: &[String]) -> ();
+    fn last_user_info(&self, sid: &str) -> Result<Option<MessageInfo>, OperationError>;
     fn todos(&self, sid: &str) -> Result<Value, OperationError>;
     fn set_todos(&self, sid: &str, todos: &Value) -> Result<(), OperationError>;
 
@@ -381,14 +404,23 @@ storage {
     fn has_steering(&self, sid: &str) -> Result<bool, OperationError>;
 
     fn v2_revert(&self, sid: &str, boundary: Option<&str>) -> Result<(), OperationError>;
-    fn v2_move(&self, sid: &str, directory: &str) -> Result<(), OperationError>;
+    fn v2_move(&self, sid: &str, directory: &str, record: &MessageWithParts) -> Result<(), OperationError>;
     fn v2_instructions(&self, sid: &str) -> Result<String, OperationError>;
+    fn v2_history_status(&self, sid: &str) -> Result<Option<(bool, Option<String>)>, OperationError>;
     fn v2_page(
         &self,
         sid: &str,
         after: Option<i64>,
         descending: bool,
         limit: usize,
+    ) -> Result<Vec<(i64, MessageWithParts)>, OperationError>;
+    fn v2_page_of(
+        &self,
+        sid: &str,
+        after: Option<i64>,
+        descending: bool,
+        limit: usize,
+        kind: Option<&str>,
     ) -> Result<Vec<(i64, MessageWithParts)>, OperationError>;
     fn v2_instruction(
         &self,

@@ -2,7 +2,7 @@ use crate::types::{FailureKind, OperationError};
 pub mod anthropic;
 mod catalog;
 mod completion;
-mod content;
+pub(crate) mod content;
 pub use completion::{request as request_completion, request_text};
 pub mod hooks;
 pub mod openai_compat;
@@ -119,21 +119,43 @@ impl std::fmt::Display for ProviderError {
     }
 }
 
-/// Status codes that are safe to re-request: the request never completed.
 /// One pooled HTTP client for the whole process: connection reuse matters
-/// when many sessions request providers at the same time.
+/// when many sessions request providers at the same time. Its requests carry
+/// API keys, custom credential headers and OAuth refresh tokens, and reqwest
+/// strips only standard authentication headers on a cross-host redirect, so
+/// redirects are followed only within the configured origin.
 pub fn client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
-            .redirect(reqwest::redirect::Policy::limited(10))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 10 {
+                    return attempt.error("too many redirects");
+                }
+                let same_origin = attempt
+                    .previous()
+                    .last()
+                    .is_some_and(|previous| same_origin(previous, attempt.url()));
+                if same_origin {
+                    attempt.follow()
+                } else {
+                    attempt.stop()
+                }
+            }))
             .pool_idle_timeout(Duration::from_secs(90))
             .build()
             .expect("process HTTP client")
     })
 }
 
+fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// Status codes that are safe to re-request: the request never completed.
 pub fn status_retryable(status: reqwest::StatusCode) -> bool {
     matches!(
         status.as_u16(),
@@ -1076,6 +1098,25 @@ pub(super) fn test_settings(options: Value) -> Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credentialed_redirects_stay_on_the_configured_origin() {
+        let url = |u: &str| reqwest::Url::parse(u).unwrap();
+        let base = url("https://api.example.com/v1/messages");
+        assert!(same_origin(
+            &base,
+            &url("https://api.example.com/v2/messages")
+        ));
+        assert!(same_origin(&base, &url("https://api.example.com:443/x")));
+        for other in [
+            "https://evil.example.net/v1/messages",
+            "http://api.example.com/v1/messages",
+            "https://api.example.com:8443/v1/messages",
+            "https://sub.api.example.com/v1/messages",
+        ] {
+            assert!(!same_origin(&base, &url(other)), "{other}");
+        }
+    }
     #[tokio::test]
     async fn request_options_and_safe_headers_override_presets_within_model_limits() {
         let cfg: ProviderCfg = serde_json::from_value(json!({"options":{"baseURL":"http://localhost/v1","apiKey":"configured-secret","maxTokens":500},"headers":{"x-mode":"preset"},"models":{"m":{"limit":{"output":1000}}}})).unwrap();
