@@ -330,11 +330,13 @@ async fn patch_config(
     }
     // A short-form preset here would be replaced by a `sandbox` object the
     // commented file merges after it; the object form merges with it.
-    let object_form = body.set.keys().any(|key| key.starts_with("sandbox"))
-        && files
-            .over
-            .as_ref()
-            .is_some_and(|(_, over)| over.get("sandbox").is_some_and(Value::is_object));
+    // This file's sandbox setting must then stay an object, whatever else a
+    // save changes; a short form it already had is left as it is.
+    let merges = files
+        .over
+        .as_ref()
+        .is_some_and(|(_, over)| over.get("sandbox").is_some_and(Value::is_object));
+    let edits_sandbox = body.set.keys().any(|key| key.starts_with("sandbox"));
     let path = changes::target(&files.path)?;
     let guards = locked(std::slice::from_ref(&path)).await?;
     let result = blocking(move || {
@@ -385,13 +387,13 @@ async fn patch_config(
             set_path(object, &key, field);
         }
         match object.get("sandbox") {
-            Some(Value::String(preset)) if object_form => {
+            Some(Value::String(preset)) if merges && edits_sandbox => {
                 let preset = preset.clone();
                 object.insert("sandbox".into(), json!({"preset": preset}));
             }
             // Keep the short form once only a preset remains.
             Some(Value::Object(sandbox))
-                if !object_form
+                if !merges
                     && sandbox.len() == 1
                     && sandbox.get("preset").is_some_and(Value::is_string) =>
             {

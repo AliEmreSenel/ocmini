@@ -811,36 +811,50 @@ impl SqliteBackend {
     /// Ends a delete's fence. Leases it took for idle sessions are released;
     /// a session that started running here meanwhile keeps its lease.
     pub fn unfence(&self, ids: &[String]) {
-        let mut fenced = self.fenced.lock().unwrap();
-        for id in ids {
-            fenced.remove(id);
-        }
-        drop(fenced);
-        for id in ids {
-            let token = self.claims.lock().unwrap().get(id).cloned();
-            let Some(token) = token else { continue };
-            let result = self.transaction(|tx| {
-                tx.execute(
-                    "DELETE FROM owner WHERE session_id=?1 AND lease_token=?2 AND NOT EXISTS(SELECT 1 FROM session WHERE id=?1 AND busy=1)",
-                    params![id, token],
-                )?;
-                tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM owner WHERE session_id=?1 AND lease_token=?2)",
-                    params![id, token],
-                    |r| r.get::<_, bool>(0),
-                )
-                .map_err(OperationError::from)
-            });
-            match result {
-                Ok(false) => {
-                    let mut claims = self.claims.lock().unwrap();
-                    if claims.get(id) == Some(&token) {
-                        claims.remove(id);
+        // Ending the fence and releasing its leases are one step under the
+        // write lock, which `fence` also takes: a retried delete fences the
+        // tree before this or after it, so this never releases a lease that
+        // a new fence has just renewed.
+        let result = self.with_write(|connection| {
+            let released = (|| {
+                let tx = self.write_tx(connection)?;
+                let mut released = Vec::new();
+                for id in ids {
+                    let token = self.claims.lock().unwrap().get(id).cloned();
+                    let Some(token) = token else { continue };
+                    tx.execute(
+                        "DELETE FROM owner WHERE session_id=?1 AND lease_token=?2 AND NOT EXISTS(SELECT 1 FROM session WHERE id=?1 AND busy=1)",
+                        params![id, token],
+                    )?;
+                    let kept: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM owner WHERE session_id=?1 AND lease_token=?2)",
+                        params![id, token],
+                        |r| r.get(0),
+                    )?;
+                    if !kept {
+                        released.push((id, token));
                     }
                 }
-                Ok(true) => {}
-                Err(error) => eprintln!("ocmini: {error}"),
+                tx.commit()?;
+                Ok::<_, OperationError>(released)
+            })();
+            // The fence ends even if its leases could not be released now;
+            // they then lapse on their own.
+            let mut fenced = self.fenced.lock().unwrap();
+            for id in ids {
+                fenced.remove(id);
             }
+            drop(fenced);
+            let mut claims = self.claims.lock().unwrap();
+            for (id, token) in released? {
+                if claims.get(id) == Some(&token) {
+                    claims.remove(id);
+                }
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            eprintln!("ocmini: {error}");
         }
     }
 

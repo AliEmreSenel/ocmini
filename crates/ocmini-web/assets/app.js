@@ -355,7 +355,14 @@
           limit: 50,
           search,
         };
-    const result = await api("GET", "/api/session?" + q(params));
+    let result;
+    try {
+      result = await api("GET", "/api/session?" + q(params));
+    } catch (error) {
+      // The list on screen stays the newest one there is; More continues it.
+      if (!paging && listing === sessionListing) cursorListing = listing;
+      throw error;
+    }
     if (listing !== sessionListing) return;
     if (params.directory && params.directory !== state.dir) return;
     // Two clicks on More fetch the same page; only the first one appends.

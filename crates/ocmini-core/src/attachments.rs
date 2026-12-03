@@ -93,6 +93,12 @@ pub fn base64_data_url(url: &str) -> Result<(String, String), String> {
         }
         return Ok((mime.to_owned(), url.to_owned()));
     }
+    // Each escape is three characters for one byte, so the decoded size is
+    // known, and refused, before anything is decoded.
+    let escapes = data.bytes().filter(|byte| *byte == b'%').count();
+    if data.len().saturating_sub(2 * escapes) as u64 > MAX_BYTES {
+        return Err("Attachment exceeds 20 MiB".into());
+    }
     let bytes = crate::http::percent_bytes(data)?;
     Ok((mime.to_owned(), data_url(mime, &bytes)?))
 }
@@ -260,5 +266,15 @@ mod tests {
             "A".repeat((MAX_BYTES.div_ceil(3) * 4 + 4) as usize)
         );
         assert!(base64_data_url(&oversized).unwrap_err().contains("20 MiB"));
+        // Percent-encoded data is sized before it is decoded, escapes and all.
+        let plain = format!("data:text/plain,{}", "a".repeat(MAX_BYTES as usize + 1));
+        assert!(base64_data_url(&plain).unwrap_err().contains("20 MiB"));
+        let escaped = format!("data:text/plain,{}", "%41".repeat(MAX_BYTES as usize + 1));
+        assert!(base64_data_url(&escaped).unwrap_err().contains("20 MiB"));
+        let fits = format!("data:text/plain,{}", "%41".repeat(1024));
+        assert_eq!(
+            base64_data_url(&fits).unwrap().1,
+            data_url("text/plain", &[b'A'; 1024]).unwrap()
+        );
     }
 }

@@ -1645,3 +1645,91 @@ async fn a_finished_job_in_a_sandbox_without_proc_is_reaped() {
     .is_ok();
     assert!(reaped, "the finished shell {pid} was left a zombie");
 }
+
+#[tokio::test]
+async fn background_stop_escalates_where_the_runner_cannot_see_proc() {
+    // The shell exits on SIGTERM, but its worker ignores it. Without /proc
+    // (read-only preset) the runner cannot watch the group, yet the stop must
+    // still reach the worker with SIGKILL before reporting the group gone.
+    let provider = Provider::start(vec![
+        tool_script(
+            "bash",
+            json!({"command":"sh -c 'trap \"\" TERM; exec sleep 30' & wait","background":true}),
+            "stubborn_job",
+        ),
+        text_script("Started", ""),
+    ])
+    .await;
+    let server = TestServer::start(&provider, json!({"sandbox":"read-only"})).await;
+    let sid = server.session(allow()).await;
+    let send = |id: &'static str| {
+        server
+            .post(&format!("/session/{sid}/message"), &prompt(id, "Go"))
+            .send()
+    };
+    send("msg_start_stubborn")
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let tool = |call: &'static str| {
+        let server = &server;
+        let sid = sid.clone();
+        async move {
+            server
+                .messages(&sid)
+                .await
+                .iter()
+                .flat_map(|m| m["parts"].as_array().unwrap().clone())
+                .find(|p| p["callID"] == call)
+                .unwrap()
+        }
+    };
+    let pid = tool("stubborn_job").await["state"]["metadata"]["pid"]
+        .as_i64()
+        .expect("background pid");
+    // Live members of the job's group, read from this side of the sandbox.
+    let members = || {
+        std::fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| std::fs::read_to_string(entry.path().join("stat")).ok())
+            .filter(|stat| {
+                let rest = stat.rsplit_once(") ").map_or("", |(_, rest)| rest);
+                let mut fields = rest.split(' ');
+                let (state, group) = (fields.next(), fields.nth(1));
+                group == Some(pid.to_string().as_str()) && !matches!(state, Some("Z" | "X"))
+            })
+            .count()
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while members() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the shell and its worker run");
+    provider
+        .push(tool_script(
+            "background_stop",
+            json!({"pid":pid}),
+            "stop_stubborn",
+        ))
+        .await;
+    provider.push(text_script("Stopped", "")).await;
+    send("msg_stop_stubborn")
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let stop = tool("stop_stubborn").await;
+    assert_eq!(stop["state"]["status"], "completed", "{stop}");
+    let left = members();
+    if left > 0 {
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+    assert_eq!(left, 0, "the stop left the worker running: {stop}");
+    assert_eq!(stop["state"]["metadata"]["groupExited"], true, "{stop}");
+}

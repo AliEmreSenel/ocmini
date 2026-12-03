@@ -280,6 +280,11 @@ async fn settings_edit_project_configuration_and_reject_invalid_results() {
     let written: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(written["sandbox"], json!({"preset":"read-only"}));
     assert_eq!(std::fs::read_to_string(&jsonc).unwrap(), commented);
+    // An unrelated save keeps that object form, so the preset stays in effect.
+    let saved = json_of(patch(json!({"compaction.auto":false})).await.unwrap(), 200).await;
+    assert_eq!(saved["sandbox"]["default"], "read-only", "{saved}");
+    let written: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(written["sandbox"], json!({"preset":"read-only"}));
 }
 
 #[tokio::test]
