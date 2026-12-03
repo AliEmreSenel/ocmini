@@ -44,6 +44,8 @@ pub struct SqliteBackend {
     scopes: Mutex<HashMap<String, SessionScope>>,
     instance: String,
     claims: Mutex<HashMap<String, String>>,
+    /// Sessions whose leases a pending delete holds; see `fence`.
+    fenced: Mutex<std::collections::HashSet<String>>,
 }
 
 impl From<rusqlite::Error> for OperationError {
@@ -94,6 +96,7 @@ impl SqliteBackend {
                 scopes: Mutex::new(Default::default()),
                 instance: "debug".into(),
                 claims: Mutex::new(HashMap::new()),
+                fenced: Mutex::new(Default::default()),
             };
             store.hook_deliveries(directory)
         })
@@ -128,6 +131,7 @@ impl SqliteBackend {
                 scopes: Mutex::new(Default::default()),
                 instance: "readonly".into(),
                 claims: Mutex::new(HashMap::new()),
+                fenced: Mutex::new(Default::default()),
             };
             // Filters and the limit run in the query, so a short listing does
             // not load and decode every saved session.
@@ -293,6 +297,7 @@ impl SqliteBackend {
             scopes: Mutex::new(Default::default()),
             instance: instance.to_string(),
             claims: Mutex::new(HashMap::new()),
+            fenced: Mutex::new(Default::default()),
         };
         // Retention is opt-in: old thread history must remain resumable from T3.
         if let Ok(days) = std::env::var("OCMINI_RETENTION_DAYS") {
@@ -397,6 +402,17 @@ impl SqliteBackend {
             .get(sid)
             .cloned()
             .unwrap_or_default();
+        // A pending delete holds this lease: the session goes idle, but no
+        // other instance may take it until the delete settles.
+        if self.fenced.lock().unwrap().contains(sid) {
+            if let Err(error) = self.execute(
+                "UPDATE session SET busy=0 WHERE id=?1 AND EXISTS(SELECT 1 FROM owner WHERE session_id=?1 AND lease_token=?2)",
+                params![sid, token],
+            ) {
+                eprintln!("ocmini: {error}");
+            }
+            return;
+        }
         let result = self.transaction(|tx| {
             tx.execute("UPDATE session SET busy=0 WHERE id=?1 AND EXISTS(SELECT 1 FROM owner WHERE session_id=?1 AND lease_token=?2)", params![sid, token])?;
             tx.execute("DELETE FROM owner WHERE session_id=?1 AND lease_token=?2", params![sid, token]).map_err(OperationError::from)
@@ -703,16 +719,88 @@ impl SqliteBackend {
         Ok(n == 1)
     }
 
-    /// Another live instance holds the session's lease.
-    pub fn owned_elsewhere(&self, id: &str) -> Result<bool, OperationError> {
-        self.with_read(|c| {
-            c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM owner WHERE session_id=?1 AND instance_id<>?2 AND lease_expires>=?3)",
-                params![id, self.instance, now_ms()],
-                |r| r.get(0),
-            )
-            .map_err(OperationError::from)
+    /// Holds the leases of a session tree that is being deleted, so no other
+    /// instance can claim it or admit input to it until the delete settles.
+    /// Refuses, taking nothing, if another live instance owns any of them.
+    /// Leases this process already holds, such as a local drain's, are
+    /// renewed; calling it again renews the whole fence.
+    pub fn fence(&self, ids: &[String]) -> Result<(), OperationError> {
+        self.with_write(|connection| {
+            let tx = self.write_tx(connection)?;
+            let now = now_ms();
+            for id in ids {
+                let foreign: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM owner WHERE session_id=?1 AND instance_id<>?2 AND lease_expires>=?3)",
+                    params![id, self.instance, now],
+                    |r| r.get(0),
+                )?;
+                if foreign {
+                    return Err(OperationError::busy("Session or a child session is busy"));
+                }
+            }
+            let mut claims = self.claims.lock().unwrap();
+            let mut taken = Vec::new();
+            for id in ids {
+                let renewed = match claims.get(id) {
+                    Some(token) => tx.execute(
+                        "UPDATE owner SET lease_expires=?3 WHERE session_id=?1 AND lease_token=?2",
+                        params![id, token, now + LEASE_MS],
+                    )? == 1,
+                    None => false,
+                };
+                if !renewed {
+                    let token = format!("{}:{}", self.instance, crate::types::hex_id("lease_"));
+                    let held = tx.execute(
+                        "INSERT INTO owner(session_id,instance_id,lease_expires,lease_token) VALUES(?1,?2,?3,?4) ON CONFLICT(session_id) DO UPDATE SET instance_id=excluded.instance_id,lease_expires=excluded.lease_expires,lease_token=excluded.lease_token WHERE owner.lease_expires<?5",
+                        params![id, self.instance, now + LEASE_MS, token, now],
+                    )?;
+                    if held == 0 {
+                        return Err(OperationError::busy("Session or a child session is busy"));
+                    }
+                    taken.push((id.clone(), token));
+                }
+            }
+            tx.commit()?;
+            claims.extend(taken);
+            self.fenced.lock().unwrap().extend(ids.iter().cloned());
+            Ok(())
         })
+    }
+
+    /// Ends a delete's fence. Leases it took for idle sessions are released;
+    /// a session that started running here meanwhile keeps its lease.
+    pub fn unfence(&self, ids: &[String]) {
+        let mut fenced = self.fenced.lock().unwrap();
+        for id in ids {
+            fenced.remove(id);
+        }
+        drop(fenced);
+        for id in ids {
+            let token = self.claims.lock().unwrap().get(id).cloned();
+            let Some(token) = token else { continue };
+            let result = self.transaction(|tx| {
+                tx.execute(
+                    "DELETE FROM owner WHERE session_id=?1 AND lease_token=?2 AND NOT EXISTS(SELECT 1 FROM session WHERE id=?1 AND busy=1)",
+                    params![id, token],
+                )?;
+                tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM owner WHERE session_id=?1 AND lease_token=?2)",
+                    params![id, token],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(OperationError::from)
+            });
+            match result {
+                Ok(false) => {
+                    let mut claims = self.claims.lock().unwrap();
+                    if claims.get(id) == Some(&token) {
+                        claims.remove(id);
+                    }
+                }
+                Ok(true) => {}
+                Err(error) => eprintln!("ocmini: {error}"),
+            }
+        }
     }
 
     pub fn is_busy(&self, id: &str) -> Result<bool, OperationError> {
@@ -1073,10 +1161,18 @@ impl SqliteBackend {
             // work was recorded moves after that work, so the provider context,
             // compaction checkpoints, rewind and fork all see the order in
             // which the model actually received the inputs.
-            tx.execute(
-                "UPDATE message SET rowid=(SELECT max(rowid)+1 FROM message),time_created=max(coalesce(time_created,0),(SELECT coalesce(max(time_created),0) FROM message WHERE session_id=?2)) WHERE id=?1 AND session_id=?2 AND EXISTS(SELECT 1 FROM message later WHERE later.session_id=?2 AND later.id<>?1 AND (coalesce(later.time_created,0),later.rowid)>(coalesce(message.time_created,0),message.rowid))",
-                params![message_id, session_id],
-            )?;
+            // The session's last message comes straight from the history
+            // index; a prompt that is already last, the usual case, costs no
+            // write and no scan.
+            let (last, latest): (String, i64) = tx
+                .prepare_cached("SELECT id,coalesce(time_created,0) FROM message WHERE session_id=?1 ORDER BY time_created DESC,rowid DESC LIMIT 1")?
+                .query_row(params![session_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            if last != message_id {
+                tx.execute(
+                    "UPDATE message SET rowid=(SELECT max(rowid)+1 FROM message),time_created=max(coalesce(time_created,0),?3) WHERE id=?1 AND session_id=?2",
+                    params![message_id, session_id, latest],
+                )?;
+            }
             tx.execute("INSERT INTO hook_turn(message_id,session_id,state,started) SELECT message_id,session_id,'running',1 FROM inbox WHERE seq=?1 ON CONFLICT(message_id) DO UPDATE SET state='running',started=1",params![seq])?;
             Ok(Some(request))
         })
@@ -1211,14 +1307,19 @@ impl SqliteBackend {
                 .collect();
             // A delivered prompt is ordered by its delivery, not by the
             // admission time its JSON keeps: copies keep the source's order.
-            let ordered: HashMap<String, i64> = tx
-                .prepare("SELECT id,time_created FROM message WHERE session_id=?1")?
-                .query_map(params![source.id], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<Result<_, _>>()?;
+            // Only the copied messages are looked up.
+            let mut position =
+                tx.prepare_cached("SELECT time_created FROM message WHERE id=?1")?;
             let positions: Vec<Option<i64>> = history
                 .iter()
-                .map(|m| ordered.get(&m.info.id).copied())
-                .collect();
+                .map(|m| {
+                    position
+                        .query_row(params![m.info.id], |r| r.get(0))
+                        .optional()
+                        .map(Option::flatten)
+                })
+                .collect::<Result<_, _>>()?;
+            drop(position);
             let PreparedFork { session: s, messages: copied, v2_state } = prepare(history)?;
             if copied.len() != positions.len() {
                 return Err("Fork copy does not match its source history".into());

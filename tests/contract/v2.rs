@@ -2038,3 +2038,63 @@ async fn v2_a_create_retry_completes_a_partial_session_with_its_selections() {
     assert_eq!(retried["data"]["model"]["id"], "test-model", "{retried}");
     assert_eq!(retried["data"]["model"]["variant"], "high", "{retried}");
 }
+
+#[tokio::test]
+async fn v2_a_prompt_and_a_control_racing_with_one_id_do_not_share_a_receipt() {
+    let provider = Provider::start(vec![]).await;
+    let server = TestServer::start(&provider, json!({})).await;
+    let sid = session(&server).await;
+    for round in 0..10 {
+        let id = format!("msg_race_{round}");
+        let prompt = server
+            .post(
+                &format!("/api/session/{sid}/prompt"),
+                &json!({"id":id,"text":"Hold","resume":false}),
+            )
+            .send();
+        let compact = server
+            .post(
+                &format!("/api/session/{sid}/compact"),
+                &json!({"id":id,"resume":false}),
+            )
+            .send();
+        let (prompt, compact) = tokio::join!(prompt, compact);
+        let mut statuses = [prompt.unwrap().status(), compact.unwrap().status()];
+        statuses.sort();
+        assert_eq!(statuses, [200, 409], "round {round}");
+    }
+}
+
+#[tokio::test]
+async fn v2_a_retracted_prompt_is_not_a_fork_boundary() {
+    let provider = Provider::start(vec![]).await;
+    let server = TestServer::start(&provider, json!({})).await;
+    let sid = session(&server).await;
+    post(
+        &server,
+        &format!("/api/session/{sid}/prompt"),
+        json!({"id":"msg_retracted","text":"Never mind","resume":false}),
+    )
+    .await;
+    let retracted = server
+        .client
+        .delete(format!(
+            "{}/api/session/{sid}/inbox/msg_retracted",
+            server.url
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retracted.status(), 204);
+    for path in ["fork", "revert/stage"] {
+        let response = server
+            .post(
+                &format!("/api/session/{sid}/{path}"),
+                &json!({"before":"msg_retracted","messageID":"msg_retracted","files":false}),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 404, "{path}");
+    }
+}

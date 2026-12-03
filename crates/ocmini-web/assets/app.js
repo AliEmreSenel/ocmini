@@ -20,6 +20,9 @@
     busy: new Set(),
     models: [],
     agents: [],
+    // The agent chosen for the next new session; empty leaves it to the
+    // directory's configured default.
+    agentPick: "",
     commands: [],
     skills: [],
     attachments: [],
@@ -162,12 +165,18 @@
   const ltr = (text) => "\u2066" + text + "\u2069";
   const basename = (path) => path.split(separators()).filter(Boolean).pop() || path;
   function fileUri(path) {
+    if (windowsPaths()) {
+      // Canonical Windows paths are verbatim (\\?\C:\x or \\?\UNC\host\share);
+      // a file URL names the drive or host directly.
+      path = path.replace(/^[\\/]{2}\?[\\/]UNC[\\/]/i, "\\\\").replace(/^[\\/]{2}\?[\\/](?=[A-Za-z]:)/, "");
+    }
     const slashed = windowsPaths() ? path.replace(/\\/g, "/") : path;
     if (windowsPaths() && slashed.startsWith("//")) {
       // \\server\share\file is file://server/share/file.
       return "file:" + slashed.split("/").map((part, index) => (index < 2 ? part : encodeURIComponent(part))).join("/");
     }
-    const parts = slashed.split("/").map(encodeURIComponent).join("/");
+    // A drive letter keeps its colon: "C%3A" is not a drive to URL parsers.
+    const parts = slashed.split("/").map(encodeURIComponent).join("/").replace(/^(\/?[A-Za-z])%3A(?=\/|$)/, "$1:");
     return "file://" + (parts.startsWith("/") ? "" : "/") + parts;
   }
   function ago(ms) {
@@ -338,6 +347,7 @@
           search,
         };
     const result = await api("GET", "/api/session?" + q(params));
+    if (params.directory && params.directory !== state.dir) return;
     state.sessions = append ? state.sessions.concat(result.data) : result.data;
     state.sessionCursor = result.cursor && result.cursor.next;
     const current = state.session && state.sessions.find((s) => s.id === state.sid);
@@ -452,6 +462,7 @@
     stopWatching();
     state.sid = null;
     state.session = null;
+    state.agentPick = "";
     state.messages = [];
     state.byId.clear();
     state.pending.clear();
@@ -561,13 +572,14 @@
     if (state.sid) return state.sid;
     // Without a selection the server applies the directory's default agent.
     const body = { location: { directory: state.dir } };
-    if ($("#agent").value) body.agent = $("#agent").value;
+    if (state.agentPick) body.agent = state.agentPick;
     if (state.selection) body.model = state.selection;
     if (state.sandboxPick) body.sandbox = state.sandboxPick;
     const created = await api("POST", "/api/session", body);
     state.sid = created.data.id;
     state.session = created.data;
     state.sandboxPick = "";
+    state.agentPick = "";
     loadSessionSandbox(state.sid);
     history.replaceState(null, "", "#" + state.sid);
     reloadSessions();
@@ -576,13 +588,17 @@
   }
 
   // ---------- catalogs ----------
+  // Catalogs belong to a workspace: a response for one the page has since
+  // left is dropped instead of replacing the current workspace's catalogs.
   async function loadCatalogs() {
+    const dir = state.dir;
     const [models, agents, commands, skills] = await Promise.allSettled([
       api("GET", "/api/model?" + located()),
       api("GET", "/api/agent?" + located()),
       api("GET", "/api/command?" + located()),
       api("GET", "/api/skill?" + located()),
     ]);
+    if (dir !== state.dir) return;
     state.models = models.status === "fulfilled" ? models.value.data : [];
     if (models.status === "rejected") toast("Models: " + models.reason.message, true);
     state.agents = agents.status === "fulfilled" ? agents.value.data.filter((a) => a.mode !== "subagent" && !a.hidden) : [];
@@ -609,7 +625,7 @@
     const agent = $("#agent");
     // Before a session exists, an untouched selector leaves the choice to the
     // directory's configured default agent, as the model selector does.
-    const selectedAgent = state.session ? state.session.agent || "build" : agent.value;
+    const selectedAgent = state.session ? state.session.agent || "build" : state.agentPick;
     const agents = state.agents.length ? state.agents : [{ id: "build", name: "build" }];
     const options = agents.map((a) => h("option", { value: a.id, text: a.name, title: a.description || "" }));
     if (!state.session) options.unshift(h("option", { value: "", text: "Default agent" }));
@@ -681,7 +697,10 @@
   }
   async function selectAgent() {
     const agent = $("#agent").value;
-    if (!state.sid) return;
+    if (!state.sid) {
+      state.agentPick = agent;
+      return;
+    }
     try {
       await api("POST", sessionPath(state.sid, "/agent"), { agent });
       if (state.session) state.session.agent = agent;
@@ -2432,11 +2451,15 @@
   // change restarts the session's sandbox at once, which stops its background
   // jobs, so the panel asks first unless sandbox.restart_warning is false.
   async function loadSandboxChoices() {
+    const dir = state.dir;
+    let choices = null;
     try {
-      state.sandboxChoices = await api("GET", "/web/api/sandbox?" + q({ directory: state.dir }));
+      choices = await api("GET", "/web/api/sandbox?" + q({ directory: dir }));
     } catch (error) {
-      state.sandboxChoices = null;
+      choices = null;
     }
+    if (dir !== state.dir) return;
+    state.sandboxChoices = choices;
     renderSandbox();
   }
   async function loadSessionSandbox(sid) {

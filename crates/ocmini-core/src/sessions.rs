@@ -792,21 +792,32 @@ where
             .await?;
     }
     let id_list: Vec<String> = sessions.iter().map(|s| s.id.clone()).collect();
-    stop(id_list.clone()).await?;
-    if !require_idle_before_hooks {
-        for session in &sessions {
-            if app.store.is_busy(&session.id)? {
-                return Err(OperationError::busy("Session or a child session is busy"));
+    // Hold the whole tree's leases before stopping anything. Stopping local
+    // work cancels its queue, so the delete must not be refused afterwards
+    // because another instance claimed part of the tree meanwhile.
+    app.store.fence(&id_list)?;
+    let settled = async {
+        stop(id_list.clone()).await?;
+        app.store.fence(&id_list)?;
+        if !require_idle_before_hooks {
+            for session in &sessions {
+                if app.store.is_busy(&session.id)? {
+                    return Err(OperationError::busy("Session or a child session is busy"));
+                }
             }
         }
+        let v2_events = sessions
+            .iter()
+            .map(|s| app.v2.prepare_delete(s))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !app.store.delete_session_checked(&session.id, &id_list)? {
+            return Err(OperationError::not_found("Session not found"));
+        }
+        Ok(v2_events)
     }
-    let v2_events = sessions
-        .iter()
-        .map(|s| app.v2.prepare_delete(s))
-        .collect::<Result<Vec<_>, _>>()?;
-    if !app.store.delete_session_checked(&session.id, &id_list)? {
-        return Err(OperationError::not_found("Session not found"));
-    }
+    .await;
+    app.store.unfence(&id_list);
+    let v2_events = settled?;
     for (session, frame) in sessions.iter().zip(v2_events) {
         if let Some(frame) = frame {
             app.v2.deleted(&session.id, frame);

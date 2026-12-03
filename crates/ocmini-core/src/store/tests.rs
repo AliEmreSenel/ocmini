@@ -284,3 +284,39 @@ fn a_fork_keeps_the_order_in_which_inputs_were_delivered() {
         ["msg_steer", "msg_answer", "msg_queued"]
     );
 }
+
+#[test]
+fn a_delete_fence_keeps_other_instances_out_of_the_tree_until_it_ends() {
+    let root = crate::test_tempdir().unwrap();
+    let path = root.path().join("history.db");
+    let deleting = Store::from_backend(SqliteBackend::open(&path, "deleting").unwrap());
+    let other = Store::from_backend(SqliteBackend::open(&path, "other").unwrap());
+    let parent = Session::new("root", "/work");
+    deleting.create_session(&parent).unwrap();
+    let mut child = Session::new("child", "/work");
+    child.parent_id = Some(parent.id.clone());
+    deleting.create_session(&child).unwrap();
+    // The child runs here; its drain holds the lease.
+    deleting.claim(&child.id).unwrap();
+    let ids = vec![parent.id.clone(), child.id.clone()];
+    deleting.fence(&ids).unwrap();
+    assert!(other.claim(&parent.id).is_err(), "no claim inside a fence");
+    let user = message(&parent, "msg_blocked", "user");
+    let request = PromptRequest {
+        message_id: Some(user.info.id.clone()),
+        ..Default::default()
+    };
+    assert!(
+        other.admit(&request, &user).is_err(),
+        "no admission inside a fence"
+    );
+    // The local drain finishing keeps the lease for the delete.
+    deleting.release(&child.id);
+    assert!(!deleting.is_busy(&child.id).unwrap());
+    assert!(other.claim(&child.id).is_err());
+    // Another instance cannot fence a tree this one holds.
+    assert!(other.fence(&ids).is_err());
+    deleting.unfence(&ids);
+    other.claim(&parent.id).unwrap();
+    other.claim(&child.id).unwrap();
+}

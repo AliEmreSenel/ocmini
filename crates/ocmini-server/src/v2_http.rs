@@ -27,6 +27,7 @@ impl From<OperationError> for Error {
             }
             FailureKind::NotFound => (StatusCode::NOT_FOUND, "NotFoundError"),
             FailureKind::Busy => (StatusCode::CONFLICT, "SessionBusyError"),
+            FailureKind::Conflict => (StatusCode::CONFLICT, "ConflictError"),
             FailureKind::HookReentry => (StatusCode::CONFLICT, "HookReentryError"),
             _ => (StatusCode::INTERNAL_SERVER_ERROR, "UnknownError"),
         };
@@ -637,14 +638,8 @@ async fn remove(State(st): State<AppState>, Path(sid): Path<String>) -> Result<S
     let session = required(&st, &sid)?;
     let st_stop = st.clone();
     crate::sessions::delete_stopping(&st.app, &session, move |ids| async move {
-        // Aborting local work cancels its queue. Refuse first if another
-        // instance runs any part of the tree, so a refused delete leaves
-        // every session's acknowledged input in place.
-        for id in &ids {
-            if st_stop.app.store.owned_elsewhere(id)? {
-                return Err(OperationError::busy("Session or a child session is busy"));
-            }
-        }
+        // The tree's leases are already held (see sessions::delete), so no
+        // other instance can start work in it while this stops local work.
         for id in &ids {
             st_stop.engine.abort(id);
         }
@@ -1231,6 +1226,16 @@ async fn session_context(
         .collect();
     Ok(data(json!(projected)))
 }
+/// Whether `id` is a message of `sid` that public history shows.
+fn public_message(st: &AppState, sid: &str, id: &str) -> Result<bool> {
+    Ok(!st.app.store.is_undelivered(id)?
+        && st
+            .app
+            .store
+            .message(sid, id)?
+            .and_then(|m| wire::message(&m))
+            .is_some())
+}
 async fn fork(
     State(st): State<AppState>,
     Path(sid): Path<String>,
@@ -1244,8 +1249,10 @@ async fn fork(
     let before = optional(&body, "before")
         .map(|v| v.as_str().ok_or_else(|| invalid("before must be a string")))
         .transpose()?;
+    // The boundary must be a message the copied history shows: not pending
+    // input, and not retracted input either.
     if let Some(id) = before {
-        if st.app.store.is_undelivered(id)? {
+        if !public_message(&st, &sid, id)? {
             return Err(missing("MessageNotFoundError", &sid, "messageID", id));
         }
     }
@@ -1278,14 +1285,7 @@ async fn revert_stage(
         ));
     }
     let id = wire::string(&body, "messageID")?;
-    if st
-        .app
-        .store
-        .message(&sid, id)?
-        .and_then(|m| wire::message(&m))
-        .is_none()
-        || st.app.store.is_undelivered(id)?
-    {
+    if !public_message(&st, &sid, id)? {
         return Err(missing("MessageNotFoundError", &sid, "messageID", id));
     }
     let revert = json!({"messageID":id,"files":[]});

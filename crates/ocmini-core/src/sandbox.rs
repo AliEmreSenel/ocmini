@@ -39,6 +39,10 @@ pub struct Environment {
     pub host: Option<CancellationToken>,
 }
 impl Environment {
+    /// The generation of this snapshot's runner, if it has one.
+    pub fn runner_generation(&self) -> Option<u64> {
+        self.runner.as_ref().map(|(_, generation)| *generation)
+    }
     /// The runner generation when the session is sandboxed: 0 if its runner
     /// has not started. `None` when tools run on the host.
     pub fn generation(&self) -> Option<u64> {
@@ -271,38 +275,47 @@ impl Registry {
             })
             .transpose()?;
         // A preset-only and a rules-only change must not each replace the
-        // other's field from an older snapshot: merge one at a time, against
-        // the saved row.
+        // other's field from an older snapshot. Each change merges against
+        // the saved row and saves only if that row is still current; another
+        // process's change in between means merging again.
         let _update = self.updates.lock().unwrap();
-        let session = &app
-            .store
-            .get_session(&session.id)?
-            .ok_or_else(|| OperationError::not_found("Session not found"))?;
-        let mut settings = match preset {
-            Some(preset) => {
-                let mut settings = self.preset_settings(&session.directory, preset)?;
-                // Selecting a preset also recovers from unreadable saved settings.
-                settings.rules = self.current(session).map(|s| s.rules).unwrap_or_default();
-                settings
+        for _ in 0..8 {
+            let session = &app
+                .store
+                .get_session(&session.id)?
+                .ok_or_else(|| OperationError::not_found("Session not found"))?;
+            let mut settings = match preset {
+                Some(preset) => {
+                    let mut settings = self.preset_settings(&session.directory, preset)?;
+                    // Selecting a preset also recovers from unreadable saved settings.
+                    settings.rules = self.current(session).map(|s| s.rules).unwrap_or_default();
+                    settings
+                }
+                None => self.current(session)?,
+            };
+            if let Some(rules) = &rules {
+                settings.rules = rules.clone();
             }
-            None => self.current(session)?,
-        };
-        if let Some(rules) = rules {
-            settings.rules = rules;
+            if let Some(saved) = self.replace(session, settings, app)? {
+                return Ok(saved);
+            }
         }
-        self.replace(session, settings, app)
+        Err(OperationError::busy(
+            "The sandbox settings kept changing; try again",
+        ))
     }
     /// Saves a root session's new settings after checking them as a launch
     /// would, and moves its tree onto them at once. Runners under the old
     /// policy stop with their background jobs; a busy session gets a new
     /// runner immediately, an idle one when its next turn starts. A command
     /// running at that moment fails rather than finishing under old grants.
+    /// `None` means the saved settings no longer match `session`.
     fn replace(
         &self,
         session: &Session,
         mut settings: Settings,
         app: &crate::engine::App,
-    ) -> Result<Value, OperationError> {
+    ) -> Result<Option<Value>, OperationError> {
         if session.parent_id.is_some() {
             return Err(OperationError::invalid(
                 "A subagent session uses its parent's sandbox",
@@ -322,9 +335,14 @@ impl Registry {
         }
         let saved = Arc::new(serde_json::to_value(&settings).map_err(|e| refused(e.to_string()))?);
         let mut entries = self.entries.lock().unwrap();
-        let mut found = false;
+        // Compare and set within the write transaction.
+        let (mut found, mut current_row) = (false, true);
         app.store.mutate_session(&session.id, |current| {
             found = true;
+            if current.sandbox != session.sandbox {
+                current_row = false;
+                return Ok(false);
+            }
             if current.sandbox.as_ref() == Some(saved.as_ref()) {
                 return Ok(false);
             }
@@ -333,6 +351,9 @@ impl Registry {
         })?;
         if !found {
             return Err(OperationError::not_found("Session not found"));
+        }
+        if !current_row {
+            return Ok(None);
         }
         let tree = tree(&entries, &session.id);
         let mut moved = Vec::new();
@@ -387,7 +408,7 @@ impl Registry {
             runner.stop("Sandbox settings changed");
         }
         restarted?;
-        Ok((*saved).clone())
+        Ok(Some((*saved).clone()))
     }
     /// Background jobs still running in a root session tree's runners. A
     /// sandbox change stops them.
@@ -589,15 +610,6 @@ impl Registry {
                 host: None,
             },
         }
-    }
-    /// The generation of the runner serving `id`, if it has one.
-    pub fn generation(&self, id: &str) -> Option<u64> {
-        self.entries
-            .lock()
-            .unwrap()
-            .get(id)
-            .filter(|e| e.runner.is_some())
-            .map(|e| e.generation)
     }
     pub fn enabled(&self, id: &str) -> bool {
         self.entries

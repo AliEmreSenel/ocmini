@@ -372,26 +372,31 @@ impl Host for App {
             return;
         }
         self.effects.release_remote(session, handle);
+        // The discard goes to the runner that created the handle, captured
+        // now: a replacement runner may already use the same number.
         #[cfg(feature = "sandbox")]
-        if self
-            .sandbox
-            .generation(session)
-            .map(file_handle::generation_bits)
-            == Some(file_handle::generation_of(handle))
         {
-            let registry = self.sandbox.clone();
-            let session = session.to_owned();
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                runtime.spawn(async move {
-                    let _ = registry
-                        .request(
-                            &session,
-                            "discard",
-                            json!({"handle":file_handle::raw(handle)}),
-                            CancellationToken::new(),
-                        )
-                        .await;
-                });
+            let environment = self.sandbox.environment(session);
+            if environment
+                .runner_generation()
+                .map(file_handle::generation_bits)
+                == Some(file_handle::generation_of(handle))
+            {
+                let session = session.to_owned();
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    runtime.spawn(async move {
+                        let _ = environment
+                            .request(
+                                &session,
+                                "discard",
+                                json!({"handle":file_handle::raw(handle)}),
+                                CancellationToken::new(),
+                                None,
+                                None,
+                            )
+                            .await;
+                    });
+                }
             }
         }
     }

@@ -255,6 +255,21 @@ impl EngineApi for Engine {
                         "messageID already belongs to an assistant message",
                     ));
                 }
+                // A retry is the same kind of input; a prompt and a control
+                // racing with one ID must not share a receipt.
+                let kind = |input: Option<&Value>| {
+                    input
+                        .and_then(|v| v["kind"].as_str())
+                        .unwrap_or("user")
+                        .to_owned()
+                };
+                if let Some(requested) = &request.v2 {
+                    if kind(existing.info.extra.get("ocminiV2Input")) != requested.kind {
+                        return Err(OperationError::conflict(
+                            "messageID already belongs to another input",
+                        ));
+                    }
+                }
                 if let Some((value, finalizing)) = app.store.turn_result(&mid)? {
                     if finalizing {
                         if let Some(state) = guard.get_mut(&sid).and_then(SessionSlot::active_mut) {

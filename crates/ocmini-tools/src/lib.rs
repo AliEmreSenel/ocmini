@@ -179,6 +179,7 @@ pub async fn run_effect(
                     session,
                     &output::directory(),
                     &env,
+                    &cancel,
                 )
                 .await
             } else {

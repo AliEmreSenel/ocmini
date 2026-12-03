@@ -310,9 +310,12 @@ impl BackgroundJob {
 
 #[cfg(unix)]
 fn prune_exited(jobs: &mut Vec<BackgroundJob>, now: std::time::Instant, ttl: Duration) {
-    jobs.retain(|job| {
+    // Retention counts from the shell's exit, but a worker that outlived it
+    // keeps the job registered, so stop and cleanup can still reach it.
+    jobs.retain_mut(|job| {
         job.exited_at
             .is_none_or(|exited_at| now.saturating_duration_since(exited_at) < ttl)
+            || job.alive()
     });
 }
 
@@ -856,10 +859,20 @@ pub async fn shell_background_with_env(
     output_directory: &Path,
     env: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<ToolOutput, OperationError> {
-    shell_background_with_description(command, None, directory, session_id, output_directory, env)
-        .await
+    shell_background_with_description(
+        command,
+        None,
+        directory,
+        session_id,
+        output_directory,
+        env,
+        &CancellationToken::new(),
+    )
+    .await
 }
 
+/// Starts a background job. `cancel` covers its startup: once the job is
+/// registered, it is stopped by session cleanup, not by the call's token.
 pub async fn shell_background_with_description(
     command: &str,
     description: Option<&str>,
@@ -867,6 +880,7 @@ pub async fn shell_background_with_description(
     session_id: &str,
     output_directory: &Path,
     env: &serde_json::Map<String, serde_json::Value>,
+    cancel: &CancellationToken,
 ) -> Result<ToolOutput, OperationError> {
     #[cfg(not(unix))]
     let _ = (session_id, description);
@@ -902,6 +916,9 @@ pub async fn shell_background_with_description(
     .await
     .map_err(|e| failure(format!("Shell setup task failed: {e}")))??;
     let mut cleanup = CleanupPath(Some(log.clone()));
+    if cancel.is_cancelled() {
+        return Err(failure("Shell cancelled"));
+    }
     let mut child = spawn_shell(command, directory, env, |process| {
         process
             .stdin(Stdio::null())
@@ -1036,6 +1053,14 @@ pub async fn shell_background_with_description(
         #[cfg(not(unix))]
         let _ = child.wait().await;
     });
+    // Cleanup (a sandbox change, an abort) cancels the token before it sweeps
+    // registered jobs. A job registered after that sweep sees the token and
+    // ends itself, so none starts under permissions that no longer apply.
+    #[cfg(unix)]
+    if cancel.is_cancelled() {
+        stop_matching_jobs(|job| job.id != job_id);
+        return Err(failure("Shell cancelled"));
+    }
     let polling = if cfg!(unix) {
         "Use background_read with job_id and offset for progress, background_list to inspect jobs, or background_stop with pid to stop it; "
     } else {
@@ -1577,6 +1602,24 @@ mod tests {
                 started_at: now - Duration::from_secs(120),
                 started_ms: 0,
                 log: None,
+                path: log_path.clone(),
+                identity,
+                exit: Some(Some(0)),
+                exited_at: Some(now - Duration::from_secs(120)),
+                group_gone: true,
+                done: std::sync::Arc::new(tokio::sync::Notify::new()),
+            },
+            // The shell exited long ago, but its process group (this test's
+            // own) still runs: the job stays reachable for stop and cleanup.
+            BackgroundJob {
+                session: "s".into(),
+                id: "orphaned".into(),
+                pid: unsafe { libc::getpgrp() } as u32,
+                command: "worker &".into(),
+                description: None,
+                started_at: now - Duration::from_secs(120),
+                started_ms: 0,
+                log: None,
                 path: log_path,
                 identity,
                 exit: Some(Some(0)),
@@ -1587,7 +1630,29 @@ mod tests {
         ];
         prune_exited(&mut jobs, now, ttl);
         let kept: Vec<_> = jobs.iter().map(|job| job.id.as_str()).collect();
-        assert_eq!(kept, vec!["running", "recent"]);
+        assert_eq!(kept, vec!["running", "recent", "orphaned"]);
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_cancelled_launch_leaves_no_job_running() {
+        let root = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let launched = shell_background_with_description(
+            "touch started-anyway",
+            None,
+            root.path(),
+            "cancelled_launch",
+            root.path(),
+            &serde_json::Map::new(),
+            &cancel,
+        )
+        .await;
+        assert!(launched.is_err());
+        assert_eq!(running_jobs("cancelled_launch"), 0);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!root.path().join("started-anyway").exists());
     }
 
     #[cfg(target_os = "linux")]
@@ -1662,6 +1727,7 @@ mod tests {
             "bg_mgmt_owner",
             root.path(),
             &serde_json::Map::new(),
+            &CancellationToken::new(),
         )
         .await
         .unwrap();
