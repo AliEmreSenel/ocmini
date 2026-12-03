@@ -509,7 +509,6 @@ impl EngineApi for Engine {
                     admission.cancel.cancel();
                     let _ = admission.app.store.cancel_hook_admissions(&id);
                 }
-                crate::tools::cancel_background_jobs(&id);
                 if let Some(state) = running.get(&id).and_then(SessionSlot::active) {
                     state.cancel.cancel();
                     // This also rejects reservations held by sibling
@@ -530,6 +529,9 @@ impl EngineApi for Engine {
                             .map(|s| s.id),
                     );
                 }
+                // Sweep after cancelling: a job registered after the sweep
+                // then sees its call cancelled and stops itself.
+                crate::tools::cancel_background_jobs(&id);
             }
         })
     }

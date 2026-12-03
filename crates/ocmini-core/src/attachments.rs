@@ -72,9 +72,18 @@ pub fn base64_data_url(url: &str) -> Result<(String, String), String> {
         mime
     };
     if header.ends_with(";base64") {
-        base64::engine::general_purpose::STANDARD
-            .decode(data)
-            .map_err(|e| format!("Invalid attachment base64: {e}"))?;
+        // Refuse by length before decoding anything, then validate in
+        // fixed-size pieces: the URL is kept as sent, so the decoded bytes
+        // are never needed whole.
+        if data.len() as u64 > MAX_BYTES.div_ceil(3) * 4 {
+            return Err("Attachment exceeds 20 MiB".into());
+        }
+        let mut buffer = [0u8; 3 * 1024];
+        for piece in data.as_bytes().chunks(4 * 1024) {
+            base64::engine::general_purpose::STANDARD
+                .decode_slice(piece, &mut buffer)
+                .map_err(|e| format!("Invalid attachment base64: {e}"))?;
+        }
         return Ok((mime.to_owned(), url.to_owned()));
     }
     let bytes = crate::http::percent_bytes(data)?;
@@ -207,5 +216,32 @@ mod tests {
         assert!(snapshot(&mut local).unwrap_err().contains("20 MiB"));
         let mut part = json!({"type":"file","mime":"image/png","url":format!("data:image/png;base64,{}", "A".repeat((MAX_BYTES * 2) as usize))});
         assert!(snapshot(&mut part).unwrap_err().contains("20 MiB"));
+    }
+    #[test]
+    fn inline_base64_is_refused_by_length_and_validated_in_pieces() {
+        let bytes: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let url = format!("data:image/png;base64,{encoded}");
+        assert_eq!(
+            base64_data_url(&url).unwrap(),
+            ("image/png".to_owned(), url.clone())
+        );
+        // A bad byte past the first piece is still found.
+        let mut broken = encoded.clone().into_bytes();
+        broken[10_000] = b'*';
+        let broken = format!(
+            "data:image/png;base64,{}",
+            String::from_utf8(broken).unwrap()
+        );
+        assert!(base64_data_url(&broken).unwrap_err().contains("Invalid"));
+        let unpadded = format!("data:image/png;base64,{}", encoded.trim_end_matches('='));
+        if unpadded.len() != url.len() {
+            assert!(base64_data_url(&unpadded).is_err());
+        }
+        let oversized = format!(
+            "data:image/png;base64,{}",
+            "A".repeat((MAX_BYTES.div_ceil(3) * 4 + 4) as usize)
+        );
+        assert!(base64_data_url(&oversized).unwrap_err().contains("20 MiB"));
     }
 }

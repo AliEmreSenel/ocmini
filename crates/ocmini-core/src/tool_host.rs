@@ -486,21 +486,14 @@ impl Host for App {
             return ocmini_tools::effects::EffectResult::from_wire(method, value);
         }
         // Work the host runs for the session stops when its execution
-        // environment changes, as a runner's work does.
+        // environment changes, as a runner's work does. The change cancels
+        // the call synchronously, before it sweeps the session's jobs.
         #[cfg(feature = "sandbox")]
-        let (cancel, _watch) = match environment.host {
-            Some(environment) => {
+        let (cancel, _call) = match &environment.host {
+            Some(host) => {
                 let cancel = ctx.cancel.child_token();
-                let done = CancellationToken::new();
-                let (stop, finished) = (cancel.clone(), done.clone());
-                tokio::spawn(async move {
-                    tokio::select! {
-                        _ = environment.cancelled() => stop.cancel(),
-                        _ = finished.cancelled() => {}
-                        _ = stop.cancelled() => {}
-                    }
-                });
-                (cancel, Some(done.drop_guard()))
+                let call = self.sandbox.bind_host(&ctx.session_id, host, &cancel);
+                (cancel, Some(call))
             }
             None => (ctx.cancel.clone(), None),
         };

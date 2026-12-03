@@ -285,26 +285,32 @@ struct BackgroundJob {
     // None is running; Some(None) is an observed termination without an exit code.
     exit: Option<Option<i32>>,
     exited_at: Option<std::time::Instant>,
-    /// The process group was seen empty after the leader exited. Its number
-    /// can then be reused by an unrelated group, so it is never probed or
-    /// signalled again.
-    group_gone: bool,
+    /// The exited shell, left unreaped while other processes of its group
+    /// run. Until it is reaped its PID, and with it the group's number,
+    /// cannot pass to another process, so the group is only probed or
+    /// signalled while the shell runs or is held here, under the registry lock.
+    held: Option<tokio::process::Child>,
     done: std::sync::Arc<tokio::sync::Notify>,
 }
 
 #[cfg(unix)]
 impl BackgroundJob {
     /// Whether any process of the job remains: a worker can outlive the
-    /// shell that started it.
+    /// shell that started it. Once the group is seen empty the shell is
+    /// reaped, and the group is never probed or signalled again.
     fn alive(&mut self) -> bool {
         if self.exit.is_none() {
             return true;
         }
-        if self.group_gone {
+        let Some(shell) = &mut self.held else {
             return false;
+        };
+        if group_running(self.pid) {
+            return true;
         }
-        self.group_gone = !group_running(self.pid);
-        !self.group_gone
+        let _ = shell.try_wait();
+        self.held = None;
+        false
     }
 }
 
@@ -573,21 +579,14 @@ pub async fn stop_background(
         tokio::select! {
             _ = tokio::time::timeout(Duration::from_millis(250), wait_grace) => {}
             _ = cancel.cancelled() => {
-                kill_group(pid);
+                signal_job(&id, libc::SIGKILL);
                 return Err(failure("Background stop cancelled"));
             }
         }
 
-        let group_alive = || group_running(pid);
-        let leader_still_running = {
-            let jobs = BACKGROUND.lock().unwrap();
-            jobs.iter()
-                .find(|job| job.id == id)
-                .is_some_and(|job| job.exit.is_none())
-        };
+        let group_alive = || job_alive(&id);
         let mut group_exited = true;
-        if leader_still_running || group_alive() {
-            kill_group(pid);
+        if signal_job(&id, libc::SIGKILL) {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
             let wait_kill = async {
                 let notified = done.notified();
@@ -771,6 +770,31 @@ pub fn read_background(
 
 #[cfg(unix)]
 use crate::process_group::kill_group;
+
+/// Whether job `id` still has a process. Probed under the registry lock, so
+/// its group's number cannot pass to another process meanwhile.
+#[cfg(unix)]
+fn job_alive(id: &str) -> bool {
+    lock_background()
+        .iter_mut()
+        .find(|job| job.id == id)
+        .is_some_and(BackgroundJob::alive)
+}
+
+/// Sends `signal` to job `id`'s process group if a process of it remains,
+/// under the registry lock. Returns whether it was sent.
+#[cfg(unix)]
+fn signal_job(id: &str, signal: libc::c_int) -> bool {
+    let mut jobs = lock_background();
+    let Some(job) = jobs.iter_mut().find(|job| job.id == id) else {
+        return false;
+    };
+    if !job.alive() {
+        return false;
+    }
+    let _ = signal_group(job.pid, signal);
+    true
+}
 
 #[cfg(unix)]
 fn stop_matching_jobs(keep: impl Fn(&BackgroundJob) -> bool) {
@@ -968,25 +992,30 @@ pub async fn shell_background_with_description(
             identity,
             exit: None,
             exited_at: None,
-            group_gone: false,
+            held: None,
             done: done.clone(),
         });
     }
     cleanup.disarm();
-    // Reap the job so an exited command never becomes a zombie. Wait with
-    // WNOWAIT first so stop_matching_jobs can never signal a reaped PID.
+    // Reap the job so an exited command never stays a zombie. Wait with
+    // WNOWAIT first so stop_matching_jobs can never signal a reaped PID, and
+    // keep the shell unreaped while its group still runs (see `held`).
     #[cfg(unix)]
     let waiter_id = job_id.clone();
     tokio::spawn(async move {
         #[cfg(unix)]
         {
+            // The shell's exit code, read without reaping it. None when the
+            // exit could not be observed that way.
+            let mut observed = None;
             if let Ok(mut exits) =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())
             {
                 loop {
                     enum Poll {
                         Retry,
-                        Exited,
+                        Exited(Option<i32>),
+                        Unknown,
                         Pending,
                     }
                     let state = {
@@ -1005,17 +1034,24 @@ pub async fn shell_background_with_description(
                             {
                                 Poll::Retry
                             } else {
-                                Poll::Exited
+                                Poll::Unknown
                             }
                         } else if unsafe { info.si_pid() } == pid as i32 {
-                            Poll::Exited
+                            Poll::Exited(
+                                (info.si_code == libc::CLD_EXITED)
+                                    .then(|| unsafe { info.si_status() }),
+                            )
                         } else {
                             Poll::Pending
                         }
                     };
                     match state {
                         Poll::Retry => continue,
-                        Poll::Exited => break,
+                        Poll::Exited(code) => {
+                            observed = Some(code);
+                            break;
+                        }
+                        Poll::Unknown => break,
                         Poll::Pending => {
                             if exits.recv().await.is_none() {
                                 break;
@@ -1024,31 +1060,47 @@ pub async fn shell_background_with_description(
                     }
                 }
             }
-            let reaped = {
+            let mut held = false;
+            if let Some(code) = observed {
+                // The shell is a zombie: its group's number is still ours.
                 let mut jobs = lock_background();
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        if let Some(job) = jobs.iter_mut().find(|job| job.id == waiter_id) {
-                            job.log = None;
-                            job.exit = Some(status.code());
-                            job.exited_at = Some(std::time::Instant::now());
-                            job.group_gone = !group_running(job.pid);
-                        }
-                        true
+                if let Some(job) = jobs.iter_mut().find(|job| job.id == waiter_id) {
+                    job.log = None;
+                    job.exit = Some(code);
+                    job.exited_at = Some(std::time::Instant::now());
+                    if group_running(pid) {
+                        job.held = Some(child);
+                        held = true;
+                    } else if let Ok(Some(status)) = child.try_wait() {
+                        job.exit = Some(status.code());
                     }
-                    _ => false,
+                } else {
+                    let _ = child.try_wait();
                 }
-            };
-            if !reaped {
+            } else {
+                // Without an unreaped view of the exit, the group's number is
+                // given up with the shell: its job is never signalled again.
                 let code = child.wait().await.ok().and_then(|status| status.code());
                 if let Some(job) = lock_background().iter_mut().find(|job| job.id == waiter_id) {
                     job.log = None;
                     job.exit = Some(code);
                     job.exited_at = Some(std::time::Instant::now());
-                    job.group_gone = !group_running(job.pid);
                 }
             }
             done.notify_waiters();
+            // Nothing reports when the rest of a held shell's group exits, so
+            // look again with growing pauses and reap the shell once it has:
+            // a zombie would still answer `kill -0` for the job's PID.
+            let mut pause = Duration::from_millis(20);
+            while held {
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(Duration::from_secs(1));
+                let mut jobs = lock_background();
+                held = jobs
+                    .iter_mut()
+                    .find(|job| job.id == waiter_id)
+                    .is_some_and(|job| job.held.is_some() && job.alive());
+            }
         }
         #[cfg(not(unix))]
         let _ = child.wait().await;
@@ -1540,6 +1592,19 @@ mod tests {
         .await
         .unwrap();
         assert!(group_running(pid), "the worker outlives its shell");
+        // The shell stays unreaped while its worker runs, so the group's
+        // number cannot pass to an unrelated process before cleanup.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let unreaped = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        } == 0
+            && unsafe { info.si_pid() } == pid as i32;
+        assert!(unreaped, "the exited shell is held");
         assert_eq!(running_jobs("orphan_owner"), 1);
         cancel_background_jobs("orphan_owner");
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -1551,9 +1616,9 @@ mod tests {
         .expect("cleanup must stop the surviving worker");
     }
 
-    #[test]
+    #[tokio::test]
     #[cfg(unix)]
-    fn prune_exited_reclaims_only_expired_finished_jobs() {
+    async fn prune_exited_reclaims_only_expired_finished_jobs() {
         let root = tempfile::tempdir().unwrap();
         let log_path = root.path().join("job.txt");
         std::fs::write(&log_path, "ok").unwrap();
@@ -1574,7 +1639,7 @@ mod tests {
                 identity,
                 exit: None,
                 exited_at: None,
-                group_gone: false,
+                held: None,
                 done: std::sync::Arc::new(tokio::sync::Notify::new()),
             },
             BackgroundJob {
@@ -1590,7 +1655,7 @@ mod tests {
                 identity,
                 exit: Some(Some(0)),
                 exited_at: Some(now),
-                group_gone: false,
+                held: None,
                 done: std::sync::Arc::new(tokio::sync::Notify::new()),
             },
             BackgroundJob {
@@ -1606,7 +1671,7 @@ mod tests {
                 identity,
                 exit: Some(Some(0)),
                 exited_at: Some(now - Duration::from_secs(120)),
-                group_gone: true,
+                held: None,
                 done: std::sync::Arc::new(tokio::sync::Notify::new()),
             },
             // The shell exited long ago, but its process group (this test's
@@ -1624,7 +1689,7 @@ mod tests {
                 identity,
                 exit: Some(Some(0)),
                 exited_at: Some(now - Duration::from_secs(120)),
-                group_gone: false,
+                held: Some(tokio::process::Command::new("true").spawn().unwrap()),
                 done: std::sync::Arc::new(tokio::sync::Notify::new()),
             },
         ];

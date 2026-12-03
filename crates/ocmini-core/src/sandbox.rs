@@ -22,14 +22,42 @@ struct Entry {
     /// Identifies `runner`, so a file handle can tell whether the runner that
     /// created it is still the one serving the session.
     generation: u64,
-    /// Cancels work the host runs for the session outside any runner when the
-    /// session's execution environment changes.
+    /// Cancelled when the session's execution environment changes. A
+    /// snapshot holding it uncancelled still describes the current entry.
     host: CancellationToken,
+    /// Tokens of the calls the host is running for the session outside any
+    /// runner, by key; see [`Registry::bind_host`].
+    calls: HashMap<u64, CancellationToken>,
+}
+impl Entry {
+    /// Cancels the host work of the environment being replaced, and every
+    /// snapshot of it, so work started from a stale snapshot stops too.
+    fn end_host_work(&mut self) {
+        std::mem::replace(&mut self.host, CancellationToken::new()).cancel();
+        for (_, call) in self.calls.drain() {
+            call.cancel();
+        }
+    }
 }
 /// Each started runner gets a new generation.
 fn next_generation() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+/// A host call bound by [`Registry::bind_host`]; dropping it unbinds the call.
+pub struct HostCall {
+    registry: std::sync::Weak<Registry>,
+    id: String,
+    key: u64,
+}
+impl Drop for HostCall {
+    fn drop(&mut self) {
+        if let Some(registry) = self.registry.upgrade() {
+            if let Some(entry) = registry.entries.lock().unwrap().get_mut(&self.id) {
+                entry.calls.remove(&self.key);
+            }
+        }
+    }
 }
 /// A session's execution environment at one moment; see [`Registry::environment`].
 pub struct Environment {
@@ -367,8 +395,10 @@ impl Registry {
             entry.policy = policy.clone();
             stopped.extend(entry.runner.take());
             // A command the host is running for the session, outside any
-            // runner, must not keep its old grants either.
-            std::mem::replace(&mut entry.host, CancellationToken::new()).cancel();
+            // runner, must not keep its old grants either. Its call is
+            // cancelled here, before the sweep below, so a job it registers
+            // after the sweep sees the cancellation and stops itself.
+            entry.end_host_work();
             // Jobs started without a sandbox must not outlive a new one, and
             // file changes prepared for the old environment cannot commit in
             // the new one; their path reservations end here.
@@ -575,6 +605,7 @@ impl Registry {
                     runner: None,
                     generation: 0,
                     host: CancellationToken::new(),
+                    calls: HashMap::new(),
                 },
             );
         }
@@ -587,6 +618,7 @@ impl Registry {
                 runner,
                 generation: next_generation(),
                 host: CancellationToken::new(),
+                calls: HashMap::new(),
             },
         );
         Ok(settings)
@@ -609,6 +641,33 @@ impl Registry {
                 runner: None,
                 host: None,
             },
+        }
+    }
+    /// Ties a host call's `cancel` to the environment `host` was read from:
+    /// it is cancelled now if that environment has already changed, otherwise
+    /// in the same step as the change, before the session's background jobs
+    /// are swept. The tie ends when the returned guard drops.
+    pub fn bind_host(
+        self: &Arc<Self>,
+        id: &str,
+        host: &CancellationToken,
+        cancel: &CancellationToken,
+    ) -> HostCall {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let key = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut entries = self.entries.lock().unwrap();
+        // A change replaces and cancels the entry's token under this lock,
+        // so an uncancelled `host` is still the entry's own.
+        match entries.get_mut(id) {
+            Some(entry) if !host.is_cancelled() => {
+                entry.calls.insert(key, cancel.clone());
+            }
+            _ => cancel.cancel(),
+        }
+        HostCall {
+            registry: Arc::downgrade(self),
+            id: id.to_owned(),
+            key,
         }
     }
     pub fn enabled(&self, id: &str) -> bool {
@@ -1058,5 +1117,54 @@ impl Runner {
         Err(OperationError::sandbox_refused(ocmini_sandbox::refusal(
             "sandbox requires Linux",
         )))
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_host_call_is_cancelled_in_the_step_that_changes_its_environment() {
+        let registry = Arc::new(Registry {
+            entries: Mutex::new(HashMap::new()),
+            updates: Mutex::new(()),
+            folder: PathBuf::new(),
+            overrides: Overrides::default(),
+            preset: None,
+        });
+        registry.entries.lock().unwrap().insert(
+            "ses".into(),
+            Entry {
+                parent: None,
+                settings: Arc::new(Value::Null),
+                policy: None,
+                runner: None,
+                generation: 0,
+                host: CancellationToken::new(),
+                calls: HashMap::new(),
+            },
+        );
+        let host = registry.environment("ses").host.unwrap();
+        let call = CancellationToken::new();
+        let bound = registry.bind_host("ses", &host, &call);
+        assert!(!call.is_cancelled());
+        registry
+            .entries
+            .lock()
+            .unwrap()
+            .get_mut("ses")
+            .unwrap()
+            .end_host_work();
+        // No task has to run first: the call already reads as cancelled.
+        assert!(call.is_cancelled());
+        drop(bound);
+        // A call bound from the stale snapshot is cancelled at once.
+        let late = CancellationToken::new();
+        let _late = registry.bind_host("ses", &host, &late);
+        assert!(late.is_cancelled());
+        // A finished call leaves nothing bound.
+        let current = registry.environment("ses").host.unwrap();
+        drop(registry.bind_host("ses", &current, &CancellationToken::new()));
+        assert!(registry.entries.lock().unwrap()["ses"].calls.is_empty());
     }
 }

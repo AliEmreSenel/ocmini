@@ -301,6 +301,12 @@ fn a_delete_fence_keeps_other_instances_out_of_the_tree_until_it_ends() {
     let ids = vec![parent.id.clone(), child.id.clone()];
     deleting.fence(&ids).unwrap();
     assert!(other.claim(&parent.id).is_err(), "no claim inside a fence");
+    // Nor does the deleting instance start new work there: the delete would
+    // cancel it, or be refused after cancelling the tree's queued input.
+    assert!(deleting
+        .claim(&parent.id)
+        .unwrap_err()
+        .contains("being deleted"));
     let user = message(&parent, "msg_blocked", "user");
     let request = PromptRequest {
         message_id: Some(user.info.id.clone()),

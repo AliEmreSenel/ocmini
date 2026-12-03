@@ -52,6 +52,69 @@ async fn child_provider_failures_reach_the_parent_tool_and_task_event() {
                 .is_some_and(|text| text.contains("CHILD_FAILURE_SENTINEL"))));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_new_subagent_stops_the_background_jobs_it_started() {
+    let provider = Provider::start(vec![
+        tool_script(
+            "task",
+            json!({"description":"Child job check","prompt":"Child work","subagent_type":"general"}),
+            "call_job_child",
+        ),
+        tool_script(
+            "bash",
+            json!({"command":"exec sleep 30","background":true}),
+            "child_job",
+        ),
+        Script::http_status_body(400, "CHILD_FAILURE_SENTINEL"),
+        text_script("Parent handled the failure", ""),
+    ])
+    .await;
+    let server = TestServer::start(&provider, json!({})).await;
+    let sid = server.session(allow()).await;
+    let mut events = server.events().await;
+    server
+        .post(
+            &format!("/session/{sid}/message"),
+            &prompt("msg_job_child", "Delegate work"),
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let ended = events.through("ocmini.task.ended").await;
+    let child = ended.last().unwrap()["properties"]["childSessionID"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(ended.last().unwrap()["properties"]["status"], "failed");
+    let pid = server
+        .messages(&child)
+        .await
+        .iter()
+        .flat_map(|m| m["parts"].as_array().unwrap().clone())
+        .find(|p| p["callID"] == "child_job")
+        .and_then(|p| p["state"]["metadata"]["pid"].as_i64())
+        .expect("background pid") as i32;
+    let stopped = tokio::time::timeout(Duration::from_secs(3), async {
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok();
+    if !stopped {
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    assert!(
+        stopped,
+        "the failed subagent left background job {pid} running"
+    );
+}
+
 #[tokio::test]
 async fn an_always_approval_can_be_revoked_by_the_session_policy() {
     let command =

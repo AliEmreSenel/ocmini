@@ -236,6 +236,34 @@ async fn settings_edit_project_configuration_and_reject_invalid_results() {
     .await;
     assert_eq!(snapshot["files"]["project"]["editable"], false);
     assert_eq!(snapshot["effective"]["small_model"], "mock/test-model");
+
+    // A commented opencode.jsonc beside a plain opencode.json: settings it
+    // does not decide are still saved, to opencode.json.
+    std::fs::write(&file, "{\"small_model\": \"mock/test-model\"}\n").unwrap();
+    let jsonc = server.directory.join("opencode.jsonc");
+    let commented = "{\n  // a comment\n  \"compaction\": {\"prune\": true}\n}\n";
+    std::fs::write(&jsonc, commented).unwrap();
+    let saved = json_of(
+        patch(json!({"model":"mock/test-model"})).await.unwrap(),
+        200,
+    )
+    .await;
+    assert_eq!(saved["effective"]["model"], "mock/test-model");
+    assert_eq!(
+        saved["files"]["project"]["locked"],
+        json!(["compaction.prune"])
+    );
+    let written: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(written["model"], "mock/test-model");
+    assert_eq!(
+        patch(json!({"compaction.prune":false}))
+            .await
+            .unwrap()
+            .status(),
+        409,
+        "a setting the commented file decides is edited there"
+    );
+    assert_eq!(std::fs::read_to_string(&jsonc).unwrap(), commented);
 }
 
 #[tokio::test]

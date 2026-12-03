@@ -268,9 +268,12 @@ pub async fn run<A: Host>(ctx: &ToolCtx<A>, plan: &Plan) -> Result<ToolOutput, O
         return Ok(ToolOutput{output:format!("Task session: {}\n\nThe task is working in the background. You will be notified automatically when it finishes.\nDO NOT sleep, poll for progress, ask the task for status, or duplicate this task's work — avoid working with the same files or topics it is using.\nWork on non-overlapping tasks, or briefly tell the user what you launched and end your response.",child.id),title:input.description.clone(),metadata:json!({"sessionId":child.id,"model":plan.model,"agent":input.subagent_type,"background":true})});
     }
     let result = tokio::select! {r=done=>{
-        // The child's turn has settled; nothing of this call is left to stop.
-        guard.armed = false;
-        r.map_err(|_|failure("Subagent ended without a result")).and_then(|r|r)
+        let r = r.map_err(|_|failure("Subagent ended without a result")).and_then(|r|r);
+        // The child's turn has settled. A new child that failed may still
+        // run background jobs it started, and nothing else depends on it, so
+        // it is stopped; an existing child's other work is left alone.
+        guard.armed = r.is_err() && input.task_id.is_none();
+        r
     },_=ctx.cancel.cancelled()=>Err(failure("Subagent cancelled"))};
     let status = if result.is_ok() {
         "completed"

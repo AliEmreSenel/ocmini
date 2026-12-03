@@ -335,9 +335,14 @@
   }
 
   // ---------- sessions ----------
+  // Each fresh listing (project, scope, search, filter) starts a generation;
+  // a page that arrives after a newer listing started belongs to another list.
+  let sessionListing = 0;
   async function loadSessions(append = false) {
     const search = $("#session-search").value.trim();
-    const params = append && state.sessionCursor
+    const paging = append && state.sessionCursor;
+    const listing = paging ? sessionListing : ++sessionListing;
+    const params = paging
       ? { cursor: state.sessionCursor }
       : {
           directory: state.scope === "project" ? state.dir : null,
@@ -347,8 +352,11 @@
           search,
         };
     const result = await api("GET", "/api/session?" + q(params));
+    if (listing !== sessionListing) return;
     if (params.directory && params.directory !== state.dir) return;
-    state.sessions = append ? state.sessions.concat(result.data) : result.data;
+    // Two clicks on More fetch the same page; only the first one appends.
+    if (paging && params.cursor !== state.sessionCursor) return;
+    state.sessions = paging ? state.sessions.concat(result.data) : result.data;
     state.sessionCursor = result.cursor && result.cursor.next;
     const current = state.session && state.sessions.find((s) => s.id === state.sid);
     if (current && current.title !== state.session.title) {
@@ -2724,8 +2732,10 @@
     const boolOptions = () => [h("option", { value: "", text: "Not set" }), h("option", { value: "true", text: "On" }), h("option", { value: "false", text: "Off" })];
     const controls = {};
     const initial = {};
+    // Fields a commented opencode.jsonc decides are edited in that file.
+    const locked = new Set(file.locked || []);
     const field = (key, options, hint) => {
-      const select = h("select", { id: "set-" + key.replace(".", "-"), disabled: !file.editable }, ...options);
+      const select = h("select", { id: "set-" + key.replace(".", "-"), disabled: !file.editable || locked.has(key) }, ...options);
       const raw = values[key];
       const value = raw == null ? "" : typeof raw === "object" ? (raw.preset || "") : String(raw);
       select.value = value;
@@ -2733,7 +2743,8 @@
       controls[key] = select;
       initial[key] = select.value;
       return h("div", { class: "field" }, h("label", { for: select.id, text: SETTING_LABELS[key] }), select,
-        hint ? h("div", { class: "hint", text: hint }) : null);
+        hint ? h("div", { class: "hint", text: hint }) : null,
+        locked.has(key) ? h("div", { class: "hint", text: "Set in " + file.lockedBy + "; edit it there to keep its comments." }) : null);
     };
     const eff = (v) => (v === "" || v == null ? "none" : String(v));
     const scopeButtons = h("div", { class: "row scope" }, ...["project", "global"].map((name) =>

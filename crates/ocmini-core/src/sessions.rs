@@ -796,8 +796,29 @@ where
     // work cancels its queue, so the delete must not be refused afterwards
     // because another instance claimed part of the tree meanwhile.
     app.store.fence(&id_list)?;
+    // The fence ends however this call ends, including when the request
+    // that started it is dropped while local work stops.
+    struct Unfence<'a>(&'a Store, &'a [String]);
+    impl Drop for Unfence<'_> {
+        fn drop(&mut self) {
+            self.0.unfence(self.1);
+        }
+    }
+    let _fence = Unfence(&app.store, &id_list);
     let settled = async {
-        stop(id_list.clone()).await?;
+        // Stopping can outlast a lease. Renew the fence as a drain renews
+        // its own lease, so no other instance takes an idle session of the
+        // tree after its queued input was cancelled here.
+        let stopping = stop(id_list.clone());
+        tokio::pin!(stopping);
+        let mut renew = tokio::time::interval(std::time::Duration::from_secs(20));
+        renew.tick().await;
+        loop {
+            tokio::select! {
+                stopped = &mut stopping => break stopped?,
+                _ = renew.tick() => app.store.fence(&id_list)?,
+            }
+        }
         app.store.fence(&id_list)?;
         if !require_idle_before_hooks {
             for session in &sessions {
@@ -816,7 +837,7 @@ where
         Ok(v2_events)
     }
     .await;
-    app.store.unfence(&id_list);
+    drop(_fence);
     let v2_events = settled?;
     for (session, frame) in sessions.iter().zip(v2_events) {
         if let Some(frame) = frame {

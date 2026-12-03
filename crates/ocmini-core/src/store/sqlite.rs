@@ -340,6 +340,12 @@ impl SqliteBackend {
     /// fresh lease are invisible to startup recovery in every other process.
     pub fn claim(&self, sid: &str) -> Result<(), OperationError> {
         self.with_write(|connection| {
+            // A pending delete holds this lease for itself; work started here
+            // now would be cancelled by it or would make it fail. `fence`
+            // records the fence under this same write lock.
+            if self.fenced.lock().unwrap().contains(sid) {
+                return Err(OperationError::busy("Session is being deleted"));
+            }
             let tx = self.write_tx(connection)?;
             let now = now_ms();
             let mut claims = self.claims.lock().unwrap();
@@ -402,27 +408,32 @@ impl SqliteBackend {
             .get(sid)
             .cloned()
             .unwrap_or_default();
-        // A pending delete holds this lease: the session goes idle, but no
-        // other instance may take it until the delete settles.
-        if self.fenced.lock().unwrap().contains(sid) {
-            if let Err(error) = self.execute(
-                "UPDATE session SET busy=0 WHERE id=?1 AND EXISTS(SELECT 1 FROM owner WHERE session_id=?1 AND lease_token=?2)",
-                params![sid, token],
-            ) {
-                eprintln!("ocmini: {error}");
-            }
-            return;
-        }
-        let result = self.transaction(|tx| {
+        let result = self.with_write(|connection| {
+            let tx = self.write_tx(connection)?;
             tx.execute("UPDATE session SET busy=0 WHERE id=?1 AND EXISTS(SELECT 1 FROM owner WHERE session_id=?1 AND lease_token=?2)", params![sid, token])?;
-            tx.execute("DELETE FROM owner WHERE session_id=?1 AND lease_token=?2", params![sid, token]).map_err(OperationError::from)
-        });
-        match result {
-            Ok(released) if released != 0 => {
-                self.claims.lock().unwrap().remove(sid);
+            // A pending delete holds this lease: the session goes idle, but no
+            // other instance may take it until the delete settles. `fence`
+            // records the fence and renews or replaces the lease under this
+            // same write lock, so the check and the release cannot straddle it.
+            if self.fenced.lock().unwrap().contains(sid) {
+                tx.commit()?;
+                return Ok(());
             }
-            Ok(_) => {}
-            Err(error) => eprintln!("ocmini: {error}"),
+            let released = tx.execute(
+                "DELETE FROM owner WHERE session_id=?1 AND lease_token=?2",
+                params![sid, token],
+            )?;
+            tx.commit()?;
+            if released != 0 {
+                let mut claims = self.claims.lock().unwrap();
+                if claims.get(sid) == Some(&token) {
+                    claims.remove(sid);
+                }
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            eprintln!("ocmini: {error}");
         }
     }
 
