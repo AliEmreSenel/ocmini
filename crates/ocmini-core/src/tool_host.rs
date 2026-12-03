@@ -416,11 +416,11 @@ impl Host for App {
         args: Value,
     ) -> Result<ocmini_tools::effects::EffectResult, OperationError> {
         let handle = args["handle"].as_u64().unwrap_or(0);
+        // Validation, dispatch and host cancellation all use this one view.
         #[cfg(feature = "sandbox")]
-        let generation = self
-            .sandbox
-            .enabled(&ctx.session_id)
-            .then(|| self.sandbox.generation(&ctx.session_id).unwrap_or(0));
+        let environment = self.sandbox.environment(&ctx.session_id);
+        #[cfg(feature = "sandbox")]
+        let generation = environment.generation();
         #[cfg(not(feature = "sandbox"))]
         let generation: Option<u64> = None;
         // A file change prepared in one execution environment never commits
@@ -445,9 +445,8 @@ impl Host for App {
             if handle != 0 {
                 wire_args["handle"] = json!(file_handle::raw(handle));
             }
-            let mut value = self
-                .sandbox
-                .request_retained(
+            let mut value = environment
+                .request(
                     &ctx.session_id,
                     method,
                     wire_args,
@@ -484,7 +483,7 @@ impl Host for App {
         // Work the host runs for the session stops when its execution
         // environment changes, as a runner's work does.
         #[cfg(feature = "sandbox")]
-        let (cancel, _watch) = match self.sandbox.host_cancel(&ctx.session_id) {
+        let (cancel, _watch) = match environment.host {
             Some(environment) => {
                 let cancel = ctx.cancel.child_token();
                 let done = CancellationToken::new();

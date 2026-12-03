@@ -1554,3 +1554,49 @@ async fn session_rules_apply_mid_turn_stop_jobs_and_switch_off_again() {
     assert_eq!(switched["effective"], "read-only");
     assert_eq!(switched["rules"], off["rules"]);
 }
+
+#[tokio::test]
+async fn enabling_the_sandbox_stops_a_running_host_command() {
+    let mut provider = Provider::start(vec![
+        tool_script(
+            "bash",
+            json!({"command":"touch started && sleep 30 && touch finished-on-host"}),
+            "host_command",
+        ),
+        text_script("Done", ""),
+    ])
+    .await;
+    let server = TestServer::start(&provider, json!({"sandbox":"off"})).await;
+    let sid = server.session(allow()).await;
+    server
+        .post(
+            &format!("/api/session/{sid}/prompt"),
+            &json!({"text":"Work"}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    provider.request().await;
+    let started = server.directory.join("started");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !started.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the host command started");
+    let response = server
+        .client
+        .put(format!("{}/web/api/session/{sid}/sandbox", server.url))
+        .json(&json!({"preset":"workspace-write"}))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    assert!(status.is_success(), "{}", response.text().await.unwrap());
+    // The turn continues only once the host command has been stopped.
+    provider.request().await;
+    assert!(!server.directory.join("finished-on-host").exists());
+}

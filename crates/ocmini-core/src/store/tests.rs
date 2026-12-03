@@ -206,3 +206,81 @@ fn an_instance_that_lost_its_lease_cannot_settle_pending_input() {
     assert!(store.pause_pending(&session.id).is_err());
     assert_eq!(store.v2_inbox(&session.id).unwrap().len(), 1);
 }
+
+#[test]
+fn an_instance_that_lost_its_lease_cannot_take_queued_input() {
+    let root = crate::test_tempdir().unwrap();
+    let path = root.path().join("history.db");
+    let store = Store::from_backend(SqliteBackend::open(&path, "stalled").unwrap());
+    let session = Session::new("leased", "/work");
+    store.create_session(&session).unwrap();
+    store.claim(&session.id).unwrap();
+    let user = message(&session, "msg_successors", "user");
+    let request = PromptRequest {
+        message_id: Some(user.info.id.clone()),
+        ..Default::default()
+    };
+    assert!(store.admit(&request, &user).unwrap());
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE owner SET instance_id='successor',lease_token='successor:lease',lease_expires=?1",
+            [crate::types::now_ms() + 60_000],
+        )
+        .unwrap();
+    assert!(store.next_prompt(&session.id).is_err());
+    assert_eq!(
+        store.v2_inbox(&session.id).unwrap().len(),
+        1,
+        "still the successor's"
+    );
+}
+
+#[test]
+fn a_fork_keeps_the_order_in_which_inputs_were_delivered() {
+    let root = crate::test_tempdir().unwrap();
+    let store = Store::from_backend(
+        SqliteBackend::open(&root.path().join("history.db"), "fork-order").unwrap(),
+    );
+    let session = Session::new("order", "/work");
+    store.create_session(&session).unwrap();
+    // The queued prompt is admitted first but delivered after a later answer.
+    let mut queued = message(&session, "msg_queued", "user");
+    queued.info.time.created = 100;
+    let request = PromptRequest {
+        message_id: Some(queued.info.id.clone()),
+        ..Default::default()
+    };
+    assert!(store.admit(&request, &queued).unwrap());
+    let mut steer = message(&session, "msg_steer", "user");
+    steer.info.time.created = 200;
+    store.add_message(&steer).unwrap();
+    let mut answer = message(&session, "msg_answer", "assistant");
+    answer.info.time.created = 300;
+    answer.info.parent_id = Some(steer.info.id.clone());
+    store.add_message(&answer).unwrap();
+    assert_eq!(
+        store.next_prompt(&session.id).unwrap().unwrap().message_id,
+        request.message_id
+    );
+    let order = |sid: &str, through: &str| -> Vec<String> {
+        store
+            .context_messages(sid, through)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.parts[0]["text"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        order(&session.id, "msg_queued"),
+        ["msg_steer", "msg_answer", "msg_queued"]
+    );
+    let fork = store.try_fork(&session, None).unwrap();
+    let copied = store.messages(&fork.id).unwrap();
+    let last = copied.last().unwrap().info.id.clone();
+    assert_eq!(copied.last().unwrap().parts[0]["text"], "msg_queued");
+    assert_eq!(
+        order(&fork.id, &last),
+        ["msg_steer", "msg_answer", "msg_queued"]
+    );
+}

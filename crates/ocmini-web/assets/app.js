@@ -500,7 +500,7 @@
       }
       state.session = session.data;
       if (session.data.location && session.data.location.directory !== state.dir) {
-        await setDirectory(session.data.location.directory, true);
+        await setDirectory(session.data.location.directory, true, () => !stale());
         if (stale()) {
           if (loading === buffer) loading = null;
           return;
@@ -607,11 +607,15 @@
   }
   function renderSelectors() {
     const agent = $("#agent");
-    const selectedAgent = (state.session && state.session.agent) || agent.value || "build";
+    // Before a session exists, an untouched selector leaves the choice to the
+    // directory's configured default agent, as the model selector does.
+    const selectedAgent = state.session ? state.session.agent || "build" : agent.value;
     const agents = state.agents.length ? state.agents : [{ id: "build", name: "build" }];
-    agent.replaceChildren(...agents.map((a) => h("option", { value: a.id, text: a.name, title: a.description || "" })));
+    const options = agents.map((a) => h("option", { value: a.id, text: a.name, title: a.description || "" }));
+    if (!state.session) options.unshift(h("option", { value: "", text: "Default agent" }));
+    agent.replaceChildren(...options);
     agent.value = selectedAgent;
-    if (agent.value !== selectedAgent) {
+    if (selectedAgent && agent.value !== selectedAgent) {
       agent.append(h("option", { value: selectedAgent, text: selectedAgent }));
       agent.value = selectedAgent;
     }
@@ -1340,6 +1344,12 @@
   }
 
   let submitting = false;
+  // The last prompt sent without an acknowledgment, and its ID.
+  let unacknowledged = null;
+  const sameAttempt = (a, b) =>
+    !!a && a.sid === b.sid && a.text === b.text && a.delivery === b.delivery &&
+    a.attachments.length === b.attachments.length && a.attachments.every((x, i) => x === b.attachments[i]) &&
+    a.skills.length === b.skills.length && a.skills.every((x, i) => x === b.skills[i]);
   async function submit(e) {
     if (e) e.preventDefault();
     // Enter submits directly; a prompt already on its way is not sent again.
@@ -1383,12 +1393,19 @@
       } else if (slash && state.commands.some((c) => c.name === slash[1])) {
         await api("POST", sessionPath(sid, "/command"), { name: slash[1], text: slash[2] || "", delivery });
       } else {
-        // The ID makes a retried request return the same receipt.
-        const id = "msg_web_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+        // The ID makes a retry return the original receipt. A send whose
+        // acknowledgment was lost may have been admitted, so sending the
+        // same draft again reuses its ID instead of running it twice.
+        const attempt = { sid, text, delivery, attachments: sentAttachments, skills: sentSkills };
+        const id = sameAttempt(unacknowledged, attempt)
+          ? unacknowledged.id
+          : "msg_web_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+        unacknowledged = { ...attempt, id };
         const body = { id, text, delivery };
         if (sentAttachments.length) body.files = sentAttachments.map((a) => ({ uri: a.uri, name: a.name }));
         if (sentSkills.length) body.skills = sentSkills.map((id) => ({ id }));
         const receipt = await api("POST", sessionPath(sid, "/prompt"), body);
+        unacknowledged = null;
         const item = receipt.data;
         if (item && !state.byId.has(item.id) && sid === state.sid && !delivered.has(item.id)) {
           state.pending.set(item.id, item);
@@ -2202,8 +2219,13 @@
   function recentProjects() {
     try { return JSON.parse(store.get("projects") || "[]"); } catch { return []; }
   }
-  async function setDirectory(dir, keepSession) {
+  // Applies only if no later directory change started meanwhile and the
+  // caller still wants it, so a slow listing cannot switch the workspace
+  // under a newer selection. Returns whether it applied.
+  async function setDirectory(dir, keepSession, wanted = () => true) {
+    const generation = ++directoryGeneration;
     const listing = await api("GET", "/web/api/fs/list?" + q({ path: dir }));
+    if (generation !== directoryGeneration || !wanted()) return false;
     const changed = listing.path !== state.dir;
     state.dir = listing.path;
     store.set("dir", state.dir);
@@ -2212,7 +2234,9 @@
     renderHeader();
     const sessions = changed || state.scope === "project" ? loadSessions().catch(fail) : (renderSessions(), null);
     await Promise.all([sessions, loadCatalogs().catch(fail), loadSandboxChoices(), initTree(listing)]);
+    return true;
   }
+  let directoryGeneration = 0;
   function changeDirectory() {
     const known = [...new Set([state.dir].concat(state.sessions.map(sessionDir), recentProjects()))].filter(Boolean);
     const input = h("input", { type: "text", value: state.dir, "aria-label": "Project directory", spellcheck: "false" });

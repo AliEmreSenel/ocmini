@@ -31,6 +31,43 @@ fn next_generation() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
+/// A session's execution environment at one moment; see [`Registry::environment`].
+pub struct Environment {
+    sandboxed: bool,
+    runner: Option<(Arc<Runner>, u64)>,
+    /// Cancelled when the environment changes, ending host work started in it.
+    pub host: Option<CancellationToken>,
+}
+impl Environment {
+    /// The runner generation when the session is sandboxed: 0 if its runner
+    /// has not started. `None` when tools run on the host.
+    pub fn generation(&self) -> Option<u64> {
+        self.sandboxed.then(|| {
+            self.runner
+                .as_ref()
+                .map_or(0, |(_, generation)| *generation)
+        })
+    }
+    /// Sends a request to this snapshot's runner. A runner replaced since the
+    /// snapshot was taken fails the request instead of a newer one serving it.
+    pub async fn request(
+        &self,
+        id: &str,
+        method: &str,
+        mut args: Value,
+        cancel: CancellationToken,
+        lease: Option<Box<dyn Send>>,
+        directory: Option<&str>,
+    ) -> Result<Value, OperationError> {
+        let (runner, _) = self.runner.as_ref().ok_or("Runner is unavailable")?;
+        if let Some(object) = args.as_object_mut() {
+            object.insert("_ocmini_session".into(), id.into());
+        }
+        runner
+            .request(method, args, cancel, lease, directory.map(str::to_owned))
+            .await
+    }
+}
 pub struct Registry {
     entries: Mutex<HashMap<String, Entry>>,
     /// Serializes settings changes so each merges against the saved row.
@@ -533,9 +570,25 @@ impl Registry {
         );
         Ok(settings)
     }
-    /// Cancelled when the session's execution environment changes.
-    pub fn host_cancel(&self, id: &str) -> Option<CancellationToken> {
-        self.entries.lock().unwrap().get(id).map(|e| e.host.clone())
+    /// How the session's tools run right now, read in one step: work bound to
+    /// this snapshot goes to its runner, or stops with its host token, even
+    /// if the sandbox changes while the work waits.
+    pub fn environment(&self, id: &str) -> Environment {
+        match self.entries.lock().unwrap().get(id) {
+            Some(entry) => Environment {
+                sandboxed: entry.policy.is_some(),
+                runner: entry
+                    .runner
+                    .clone()
+                    .map(|runner| (runner, entry.generation)),
+                host: Some(entry.host.clone()),
+            },
+            None => Environment {
+                sandboxed: false,
+                runner: None,
+                host: None,
+            },
+        }
     }
     /// The generation of the runner serving `id`, if it has one.
     pub fn generation(&self, id: &str) -> Option<u64> {
@@ -572,19 +625,8 @@ impl Registry {
         lease: Option<Box<dyn Send>>,
         directory: Option<&str>,
     ) -> Result<Value, OperationError> {
-        let runner = self
-            .entries
-            .lock()
-            .unwrap()
-            .get(id)
-            .and_then(|e| e.runner.clone())
-            .ok_or("Runner is unavailable")?;
-        let mut args = args;
-        if let Some(object) = args.as_object_mut() {
-            object.insert("_ocmini_session".into(), id.into());
-        }
-        runner
-            .request(method, args, cancel, lease, directory.map(str::to_owned))
+        self.environment(id)
+            .request(id, method, args, cancel, lease, directory)
             .await
     }
     pub fn stop_jobs(self: &Arc<Self>, id: &str) {

@@ -703,6 +703,18 @@ impl SqliteBackend {
         Ok(n == 1)
     }
 
+    /// Another live instance holds the session's lease.
+    pub fn owned_elsewhere(&self, id: &str) -> Result<bool, OperationError> {
+        self.with_read(|c| {
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM owner WHERE session_id=?1 AND instance_id<>?2 AND lease_expires>=?3)",
+                params![id, self.instance, now_ms()],
+                |r| r.get(0),
+            )
+            .map_err(OperationError::from)
+        })
+    }
+
     pub fn is_busy(&self, id: &str) -> Result<bool, OperationError> {
         Ok(self
             .with_read(|c| {
@@ -1045,6 +1057,9 @@ impl SqliteBackend {
 
     pub fn next_prompt(&self, session_id: &str) -> Result<Option<PromptRequest>, OperationError> {
         self.transaction(|tx| {
+            // A stalled instance can resume after a successor took the lease
+            // and before its own heartbeat notices; the queue is not its own.
+            self.check_claim(tx, session_id)?;
             // A compaction or move control is a barrier: every input admitted
             // before it is delivered first, whatever its delivery mode.
             let next: Option<(i64,String,String)> = tx.query_row("SELECT seq,request,message_id FROM inbox WHERE session_id=?1 AND started=0 AND seq <= coalesce((SELECT min(seq) FROM inbox WHERE session_id=?1 AND started=0 AND json_extract(request,'$.v2.kind') IN ('compaction','move')),9223372036854775807) ORDER BY coalesce(json_extract(request,'$.v2.kind'),'') IN ('compaction','move'),CASE coalesce(json_extract(request,'$.v2.delivery'),'steer') WHEN 'steer' THEN 0 ELSE 1 END,seq LIMIT 1", params![session_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
@@ -1187,17 +1202,36 @@ impl SqliteBackend {
                 .prepare("SELECT message_id FROM inbox WHERE session_id=?1 AND started=0")?
                 .query_map(params![source.id], |r| r.get(0))?
                 .collect::<Result<_, _>>()?;
-            let history = read_messages(tx, &source.id, None, up_to)?
+            let history: Vec<MessageWithParts> = read_messages(tx, &source.id, None, up_to)?
                 .into_iter()
                 .filter(|m| {
                     !undelivered.contains(&m.info.id)
                         && m.info.extra.get("ocminiV2Cancelled") != Some(&Value::Bool(true))
                 })
                 .collect();
+            // A delivered prompt is ordered by its delivery, not by the
+            // admission time its JSON keeps: copies keep the source's order.
+            let ordered: HashMap<String, i64> = tx
+                .prepare("SELECT id,time_created FROM message WHERE session_id=?1")?
+                .query_map(params![source.id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            let positions: Vec<Option<i64>> = history
+                .iter()
+                .map(|m| ordered.get(&m.info.id).copied())
+                .collect();
             let PreparedFork { session: s, messages: copied, v2_state } = prepare(history)?;
+            if copied.len() != positions.len() {
+                return Err("Fork copy does not match its source history".into());
+            }
             tx.execute("INSERT INTO session(id,json,time_created,time_updated,parent_id,directory) VALUES(?1,?2,?3,?4,NULL,?5)", params![s.id,serde_json::to_string(&s).map_err(data_error)?,s.time.created,s.time.updated,scope_key(&s.directory)])?;
-            for m in copied {
+            for (m, position) in copied.into_iter().zip(positions) {
                 save_message(tx, &m)?;
+                if let Some(position) = position.filter(|p| *p != m.info.time.created) {
+                    tx.execute(
+                        "UPDATE message SET time_created=?2 WHERE id=?1",
+                        params![m.info.id, position],
+                    )?;
+                }
             }
             if let Some(state) = &v2_state {
                 v2::update_state(tx, &s.id, state)?;

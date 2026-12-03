@@ -538,17 +538,22 @@ async fn create(State(st): State<AppState>, Body(body): Body) -> Result<Json<Val
         .to_owned();
     let mut s = Session::new(title.unwrap_or("New session"), &dir);
     s.parent_id = parent.map(str::to_owned);
+    // The session's initial selections, for a new session and for a retry
+    // that completes one whose creation stopped before they were stored.
+    let mut initial = json!({"agent": agent});
+    if let Some(model) = optional(&body, "model") {
+        wire::model_in(model)?;
+        initial["model"] = model.clone();
+    }
     if let Some(id) = optional(&body, "id") {
         let id = id
             .as_str()
             .filter(|s| s.starts_with("ses_"))
             .ok_or_else(|| invalid("Invalid session id"))?;
         if let Some(existing) = st.app.store.get_session(id)? {
-            // A retry completes a creation that stopped before its v2 state
-            // was stored, instead of returning a session without selections.
             let mut state = st.app.store.v2_state(id)?;
             if state.get("agent").is_none() {
-                state = st.app.store.v2_update(id, &json!({"agent": agent}))?;
+                state = st.app.store.v2_update(id, &initial)?;
             }
             return Ok(data(wire::session(&existing, &state)));
         }
@@ -570,15 +575,8 @@ async fn create(State(st): State<AppState>, Body(body): Body) -> Result<Json<Val
     s.permission = optional(&body, "permissions")
         .map(wire::rules)
         .transpose()?;
-    if let Some(model) = optional(&body, "model") {
-        wire::model_in(model)?;
-    }
     let s = crate::sessions::create(&st.app, s, optional(&body, "metadata")).await?;
-    let mut state = json!({"agent": agent});
-    if let Some(model) = optional(&body, "model") {
-        state["model"] = model.clone();
-    }
-    let state = st.app.store.v2_update(&s.id, &state)?;
+    let state = st.app.store.v2_update(&s.id, &initial)?;
     let mut event = json!({"sessionID":s.id,"projectID":s.project_id,"slug":s.slug,"version":crate::OPENCODE_COMPAT_VERSION,"location":{"directory":s.directory},"title":s.title,"agent":state["agent"]});
     if let Some(model) = state.get("model") {
         event["model"] = model.clone();
@@ -639,6 +637,14 @@ async fn remove(State(st): State<AppState>, Path(sid): Path<String>) -> Result<S
     let session = required(&st, &sid)?;
     let st_stop = st.clone();
     crate::sessions::delete_stopping(&st.app, &session, move |ids| async move {
+        // Aborting local work cancels its queue. Refuse first if another
+        // instance runs any part of the tree, so a refused delete leaves
+        // every session's acknowledged input in place.
+        for id in &ids {
+            if st_stop.app.store.owned_elsewhere(id)? {
+                return Err(OperationError::busy("Session or a child session is busy"));
+            }
+        }
         for id in &ids {
             st_stop.engine.abort(id);
         }

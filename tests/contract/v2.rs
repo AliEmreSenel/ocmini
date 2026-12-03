@@ -1961,3 +1961,80 @@ r=json.load(sys.stdin);assert r['input']['subagent_type']=='general';print(json.
     let parent = provider.request().await;
     assert!(parent.to_string().contains("Child result"), "{parent}");
 }
+
+#[tokio::test]
+async fn v2_a_delete_refused_for_remote_work_keeps_local_queues() {
+    let (release, gate) = oneshot::channel();
+    let mut stalled = text_script("Child working", "");
+    stalled.gate = Some(gate);
+    let mut provider = Provider::start(vec![stalled, text_script("Queued done", "")]).await;
+    let server = TestServer::start(&provider, json!({})).await;
+    let root = session(&server).await;
+    let child = post(
+        &server,
+        "/api/session",
+        json!({"parentID":root,"model":{"id":"test-model","providerID":"mock"}}),
+    )
+    .await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut events = server.events_at("/api/event").await;
+    post(
+        &server,
+        &format!("/api/session/{child}/prompt"),
+        json!({"text":"Work"}),
+    )
+    .await;
+    events.through("session.text.delta").await;
+    post(
+        &server,
+        &format!("/api/session/{child}/prompt"),
+        json!({"id":"msg_child_queued","text":"Keep me","delivery":"queue"}),
+    )
+    .await;
+    // Another instance is running the root.
+    rusqlite::Connection::open(server.root.path().join(".local/share/ocmini/ocmini.db"))
+    .unwrap()
+    .execute_batch(&format!(
+        "INSERT INTO owner(session_id,instance_id,lease_expires,lease_token) VALUES('{root}','other-instance',9223372036854775000,'other:lease');
+         UPDATE session SET busy=1 WHERE id='{root}';"
+    ))
+    .unwrap();
+    let refused = server
+        .client
+        .delete(format!("{}/api/session/{root}", server.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 409);
+    assert_eq!(
+        get(&server, &format!("/api/session/{child}/inbox")).await["data"][0]["id"],
+        "msg_child_queued",
+        "a refused delete leaves acknowledged work in place"
+    );
+    release.send(()).unwrap();
+    provider.request().await;
+    provider.request().await;
+}
+
+#[tokio::test]
+async fn v2_a_create_retry_completes_a_partial_session_with_its_selections() {
+    let provider = Provider::start(vec![]).await;
+    let server = TestServer::start(&provider, json!({})).await;
+    let body = json!({"id":"ses_partial_create","location":{"directory":server.directory},
+        "model":{"id":"test-model","providerID":"mock","variant":"high"}});
+    post(&server, "/api/session", body.clone()).await;
+    // The first attempt stopped after storing the session row.
+    rusqlite::Connection::open(server.root.path().join(".local/share/ocmini/ocmini.db"))
+        .unwrap()
+        .execute(
+            "DELETE FROM v2_state WHERE session_id='ses_partial_create'",
+            [],
+        )
+        .unwrap();
+    let retried = post(&server, "/api/session", body).await;
+    assert_eq!(retried["data"]["agent"], "build", "{retried}");
+    assert_eq!(retried["data"]["model"]["id"], "test-model", "{retried}");
+    assert_eq!(retried["data"]["model"]["variant"], "high", "{retried}");
+}
