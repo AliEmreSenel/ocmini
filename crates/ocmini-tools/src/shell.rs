@@ -634,9 +634,12 @@ pub async fn stop_background(
         // After the shell is reaped, a probe of the group's number can only
         // misreport, never signal: it reads exited once no member answers.
         let group_alive = || job_alive(&id) || group_state(pid) != Group::Empty;
-        let killed = signal_job(&id, libc::SIGKILL)?;
+        // Darwin can return EPERM for a group containing only the exited
+        // shell we are holding. Release the hold and check whether the group
+        // disappears before treating a signal error as a stop failure.
+        let escalation = signal_job(&id, libc::SIGKILL);
         drop(stop);
-        if killed {
+        if !matches!(&escalation, Ok(false)) {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
             let wait_kill = async {
                 let notified = done.notified();
@@ -670,7 +673,7 @@ pub async fn stop_background(
         };
         let output = if group_exited {
             format!("Stopped background job {id} (pid {pid}) and its process group.")
-        } else if killed {
+        } else if escalation? {
             format!(
                 "Sent SIGKILL to background job {id} (pid {pid}); could not confirm that its process group exited."
             )
